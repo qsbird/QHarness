@@ -1,0 +1,217 @@
+import type { ContextManifest } from "./session.js";
+import type { ZoneRule } from "./zone.js";
+
+export type AgentProviderKind =
+  | "deepseek"
+  | "openai-compatible"
+  | "openai"
+  | "openai-codex"
+  | "anthropic"
+  | "google"
+  | "agy-acp";
+
+export type AgentRole = "analyst" | "developer" | "reviewer" | "arbiter";
+
+export type ConsensusQuorumMode = "weighted" | "majority" | "unanimous";
+
+export type MultiAgentStage = "requirements" | "development" | "review";
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  enabled: boolean;
+  provider: AgentProviderKind;
+  apiKey: string;
+  hasApiKey?: boolean;
+  baseUrl: string;
+  modelId: string;
+  cliCommand?: string;
+  cliArgs?: string[];
+  thinkingEnabled: boolean;
+  maxSteps?: number;
+  roles: AgentRole[];
+  weight: number;
+  systemPromptSuffix?: string;
+  createdAt: number;
+}
+
+export type OAuthProviderId = "openai-codex";
+
+export interface OAuthLoginProgress {
+  loginId: string;
+  method: "browser" | "device_code";
+  status: "starting" | "waiting_auth" | "completed" | "failed" | "cancelled";
+  authUrl?: string;
+  userCode?: string;
+  verificationUri?: string;
+  instructions?: string;
+  needsManualCode?: boolean;
+  error?: string;
+}
+
+export interface OAuthProviderStatus {
+  providerId: OAuthProviderId;
+  connected: boolean;
+  accountId?: string;
+  expiresAt?: number;
+  activeLogin?: OAuthLoginProgress;
+}
+
+export interface CliToolAvailability {
+  name: "agy" | "codex" | "gemini";
+  installed: boolean;
+  resolvedPath?: string;
+}
+
+export interface CodexModelOption {
+  id: string;
+  name: string;
+  contextWindow?: number;
+  maxTokens?: number;
+  reasoning?: boolean;
+  description?: string;
+  source: "live" | "catalog" | "legacy";
+}
+
+export interface CodexModelListResponse {
+  models: CodexModelOption[];
+  legacyModels: CodexModelOption[];
+  defaultModelId: string;
+  source: "live" | "catalog";
+  fetchedAt: number;
+  warning?: string;
+}
+
+export type CreateAgentProfileInput = Omit<
+  AgentProfile,
+  "id" | "createdAt" | "hasApiKey" | "apiKey"
+> & {
+  apiKey?: string;
+};
+
+export type UpdateAgentProfileInput = Partial<CreateAgentProfileInput> & {
+  clearApiKey?: boolean;
+};
+
+export interface RequirementProposal {
+  agentId: string;
+  agentName: string;
+  weight: number;
+  summary: string;
+  goals: string[];
+  acceptanceCriteria: string[];
+  targetFiles: string[];
+  risks: string[];
+  edgeCases: string[];
+  vote: "proceed" | "clarify" | "reject";
+  confidence: number;
+  rawOutput: string;
+}
+
+export interface ConsensusSpec {
+  summary: string;
+  agreedGoals: string[];
+  acceptanceCriteria: string[];
+  targetFiles: string[];
+  divergences: string[];
+  risks: string[];
+  proceedWeight: number;
+  clarifyWeight: number;
+  rejectWeight: number;
+  totalWeight: number;
+  artifactName?: string;
+}
+
+export interface DevCandidateSummary {
+  agentId: string;
+  agentName: string;
+  nodeId: string;
+  branchName: string;
+  status: "completed" | "failed" | "aborted";
+  summary: string;
+  changedFilesCount: number;
+  additions: number;
+  deletions: number;
+  readonlyViolations: number;
+  hygieneWarnings: number;
+  fixRound: number;
+}
+
+export interface ReviewFinding {
+  severity: "blocker" | "major" | "minor" | "suggestion";
+  file?: string;
+  line?: number;
+  message: string;
+  suggestedFix?: string;
+}
+
+export interface ReviewVerdict {
+  agentId: string;
+  agentName: string;
+  weight: number;
+  candidateNodeId: string;
+  verdict: "approve" | "request_changes" | "reject";
+  score: number;
+  summary: string;
+  findings: ReviewFinding[];
+  rawOutput: string;
+}
+
+export interface CandidateTally {
+  candidateNodeId: string;
+  agentName: string;
+  approveWeight: number;
+  requestChangesWeight: number;
+  rejectWeight: number;
+  totalWeight: number;
+  approveCount: number;
+  reviewerCount: number;
+  approvalRatio: number;
+  averageScore: number;
+  blockerCount: number;
+  passedQuorum: boolean;
+  verdicts: ReviewVerdict[];
+}
+
+export interface CollectiveDecisionRecord {
+  runId: string;
+  stage: MultiAgentStage | "decision";
+  quorumMode: ConsensusQuorumMode;
+  outcome: "approved" | "changes_requested" | "rejected" | "needs_human" | "spec_ready";
+  winningCandidateNodeId?: string;
+  winningAgentName?: string;
+  rationale: string;
+  spec?: ConsensusSpec;
+  proposals?: RequirementProposal[];
+  candidates?: DevCandidateSummary[];
+  tallies?: CandidateTally[];
+  fixRoundsUsed?: number;
+  humanOverride?: {
+    chosenCandidateNodeId?: string;
+    decision: "approve" | "reject";
+    note?: string;
+    decidedAt: number;
+  };
+}
+
+export interface RunMultiAgentInput {
+  parentId: string | null;
+  prompt: string;
+  contextManifest?: ContextManifest;
+  branchName?: string;
+  zoneOverride?: ZoneRule[];
+  stages: MultiAgentStage[];
+  analystAgentIds?: string[];
+  developerAgentIds?: string[];
+  reviewerAgentIds?: string[];
+  arbiterAgentId?: string;
+  quorumMode?: ConsensusQuorumMode;
+  maxFixLoops?: number;
+}
+
+export interface ResolveDecisionInput {
+  decisionNodeId: string;
+  action: "adopt_candidate" | "approve_as_is" | "reject";
+  candidateNodeId?: string;
+  note?: string;
+}

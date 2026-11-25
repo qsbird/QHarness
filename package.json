@@ -1,0 +1,26 @@
+{
+  "name": "qharness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c cyan,magenta \"npm run dev --workspace=@qharness/server\" \"npm run dev --workspace=@qharness/web\"",
+    "build": "npm run build --workspace=@qharness/shared && npm run build --workspace=@qharness/zone-engine && npm run build --workspace=@qharness/runtime-daemon && npm run build --workspace=@qharness/agent-core && npm run build --workspace=@qharness/server && npm run build --workspace=@qharness/web",
+    "typecheck": "npm run typecheck --workspace=@qharness/shared && npm run typecheck --workspace=@qharness/zone-engine && npm run typecheck --workspace=@qharness/runtime-daemon && npm run typecheck --workspace=@qharness/agent-core && npm run typecheck --workspace=@qharness/server && npm run typecheck --workspace=@qharness/web",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}

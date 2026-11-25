@@ -1,0 +1,11 @@
+reference/
+node_modules/
+dist/
+coverage/
+.qharness-data/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.tsbuildinfo

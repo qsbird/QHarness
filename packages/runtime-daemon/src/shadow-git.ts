@@ -1,0 +1,544 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { link, rename, rm, stat } from "node:fs/promises";
+import path from "node:path";
+import type { FileChangeStat, FileDiffEntry } from "@qharness/shared";
+import type { ZoneResolver } from "@qharness/zone-engine";
+
+const MAX_UNTRACKED_FILE_BYTES = 4 * 1024 * 1024;
+const ARGUMENT_BUDGET = process.platform === "win32" ? 24_000 : 128 * 1024;
+const EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+const SHADOW_GIT_CONFIG = `[core]
+\tautocrlf = false
+\tlongpaths = true
+\tsymlinks = false
+\tfsmonitor = false
+\tuntrackedCache = true
+\tquotepath = false
+\tsplitIndex = false
+[feature]
+\tmanyFiles = true
+[index]
+\tversion = 4
+\tthreads = true
+`;
+
+interface GitExecResult {
+  exitCode: number;
+  stdout: Buffer;
+  stderr: string;
+}
+
+function splitNul(buf: Buffer): string[] {
+  const text = buf.toString("utf8");
+  if (!text) return [];
+  const parts = text.split("\0");
+  if (parts[parts.length - 1] === "") parts.pop();
+  return parts.filter((p) => p.length > 0);
+}
+
+function literalPathspec(p: string): string {
+  return `:(literal)${p}`;
+}
+
+export class ShadowGitEngine {
+  private readonly worktreeRoot: string;
+  private readonly shadowGitDir: string;
+  private initialized = false;
+  private mutexTail: Promise<void> = Promise.resolve();
+
+  constructor(worktreeRoot: string, shadowGitDir: string) {
+    this.worktreeRoot = path.resolve(worktreeRoot);
+    this.shadowGitDir = path.resolve(shadowGitDir);
+  }
+
+  private withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutexTail.then(fn, fn);
+    this.mutexTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async runGit(
+    args: string[],
+    options?: { stdin?: string | Buffer; indexFile?: string; withWorktree?: boolean },
+  ): Promise<GitExecResult> {
+    const fullArgs =
+      options?.withWorktree === false
+        ? ["--git-dir", this.shadowGitDir, ...args]
+        : ["--git-dir", this.shadowGitDir, "--work-tree", this.worktreeRoot, ...args];
+
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (options?.indexFile) {
+      env.GIT_INDEX_FILE = options.indexFile;
+    }
+
+    return new Promise((resolve, reject) => {
+      const child = spawn("git", fullArgs, {
+        cwd: this.worktreeRoot,
+        env,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+      child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+      child.on("error", reject);
+      child.on("close", (code) => {
+        resolve({
+          exitCode: code ?? 1,
+          stdout: Buffer.concat(stdoutChunks),
+          stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        });
+      });
+
+      if (options?.stdin !== undefined) {
+        child.stdin.write(options.stdin);
+      }
+      child.stdin.end();
+    });
+  }
+
+  private async runGitChecked(
+    args: string[],
+    options?: { stdin?: string | Buffer; indexFile?: string; withWorktree?: boolean },
+  ): Promise<Buffer> {
+    const res = await this.runGit(args, options);
+    if (res.exitCode !== 0) {
+      throw new Error(`git ${args.join(" ")} failed (exit ${res.exitCode}): ${res.stderr.trim()}`);
+    }
+    return res.stdout;
+  }
+
+  private async retryLooseObjectWrite<T>(fn: () => Promise<T>): Promise<T> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        lastError = err;
+        if (process.platform !== "win32" || attempt === 2) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+    throw lastError;
+  }
+
+  private async resolveRealGitCommonObjects(): Promise<string | null> {
+    const dotGit = path.join(this.worktreeRoot, ".git");
+    if (!existsSync(dotGit)) return null;
+    try {
+      const st = statSync(dotGit);
+      let gitDir = dotGit;
+      if (st.isFile()) {
+        const content = readFileSync(dotGit, "utf8");
+        const match = /^gitdir:\s*(.+)$/m.exec(content);
+        if (!match?.[1]) return null;
+        gitDir = path.resolve(this.worktreeRoot, match[1].trim());
+      }
+      const commonFile = path.join(gitDir, "commondir");
+      const commonDir = existsSync(commonFile)
+        ? path.resolve(gitDir, readFileSync(commonFile, "utf8").trim())
+        : gitDir;
+      const objectsDir = path.join(commonDir, "objects");
+      return existsSync(objectsDir) ? objectsDir : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async ensureInitialized(): Promise<void> {
+    if (this.initialized && existsSync(path.join(this.shadowGitDir, "HEAD"))) return;
+    mkdirSync(this.shadowGitDir, { recursive: true });
+    if (!existsSync(path.join(this.shadowGitDir, "HEAD"))) {
+      await this.runGitChecked(["init"], { withWorktree: false });
+    }
+
+    const customCfgPath = path.join(this.shadowGitDir, "qharness.gitconfig");
+    writeFileSync(customCfgPath, SHADOW_GIT_CONFIG, "utf8");
+    const mainCfgPath = path.join(this.shadowGitDir, "config");
+    const currentCfg = existsSync(mainCfgPath) ? readFileSync(mainCfgPath, "utf8") : "";
+    if (!currentCfg.includes("qharness.gitconfig")) {
+      const addition = `\n[include]\n\tpath = qharness.gitconfig\n`;
+      writeFileSync(mainCfgPath, currentCfg + addition, "utf8");
+    }
+
+    const realObjects = await this.resolveRealGitCommonObjects();
+    if (realObjects) {
+      const infoDir = path.join(this.shadowGitDir, "objects", "info");
+      mkdirSync(infoDir, { recursive: true });
+      const alternatesPath = path.join(infoDir, "alternates");
+      writeFileSync(alternatesPath, `${realObjects}\n`, "utf8");
+    }
+    this.initialized = true;
+  }
+
+  private async withTempIndex<T>(fn: (tempIndexPath: string) => Promise<T>, commitIndex = false): Promise<T> {
+    const mainIndex = path.join(this.shadowGitDir, "index");
+    const tempIndex = path.join(
+      this.shadowGitDir,
+      `index.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+
+    if (existsSync(mainIndex)) {
+      try {
+        await link(mainIndex, tempIndex);
+      } catch {
+        writeFileSync(tempIndex, readFileSync(mainIndex));
+      }
+    }
+
+    try {
+      const value = await fn(tempIndex);
+      if (commitIndex && existsSync(tempIndex)) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            await rename(tempIndex, mainIndex);
+            break;
+          } catch (err) {
+            if (attempt === 2) throw err;
+            await new Promise((r) => setTimeout(r, 20));
+          }
+        }
+      }
+      return value;
+    } finally {
+      if (existsSync(tempIndex)) {
+        await rm(tempIndex, { force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  async capture(resolver: ZoneResolver): Promise<string> {
+    return this.withLock(async () => {
+      await this.ensureInitialized();
+
+      return this.withTempIndex(async (indexFile) => {
+        const hasIndex = existsSync(indexFile);
+        const trackedSet = new Set<string>();
+        const changedTracked: string[] = [];
+
+        if (hasIndex) {
+          const [trackedBuf, diffBuf] = await Promise.all([
+            this.runGitChecked(["ls-files", "-z"], { indexFile }),
+            this.runGitChecked(["diff-files", "--name-only", "-z"], { indexFile }),
+          ]);
+          for (const p of splitNul(trackedBuf)) trackedSet.add(p);
+          for (const p of splitNul(diffBuf)) changedTracked.push(p);
+        }
+
+        const untrackedBuf = await this.runGitChecked(["ls-files", "--others", "-z"], { indexFile });
+        const untracked = splitNul(untrackedBuf);
+
+        const toRemove: string[] = [];
+        const toAdd: string[] = [];
+
+        // Drop previously tracked paths that are now excluded by zone rules
+        for (const p of trackedSet) {
+          if (!resolver.isSnapshotTracked(p, false)) {
+            toRemove.push(p);
+          }
+        }
+
+        for (const p of changedTracked) {
+          if (!resolver.isSnapshotTracked(p, false)) {
+            if (!toRemove.includes(p)) toRemove.push(p);
+            continue;
+          }
+          const abs = path.join(this.worktreeRoot, p);
+          if (!existsSync(abs)) {
+            toRemove.push(p);
+          } else {
+            toAdd.push(p);
+          }
+        }
+
+        for (const p of untracked) {
+          if (!resolver.isSnapshotTracked(p, false)) continue;
+          const abs = path.join(this.worktreeRoot, p);
+          try {
+            const st = await stat(abs);
+            if (!st.isFile() || st.size > MAX_UNTRACKED_FILE_BYTES) continue;
+            toAdd.push(p);
+          } catch {
+            continue;
+          }
+        }
+
+        if (toRemove.length > 0) {
+          await this.runGitChecked(["update-index", "--force-remove", "-z", "--stdin"], {
+            indexFile,
+            stdin: toRemove.join("\0") + "\0",
+          });
+        }
+
+        if (toAdd.length > 0) {
+          await this.retryLooseObjectWrite(() =>
+            this.runGitChecked(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], {
+              indexFile,
+              stdin: toAdd.join("\0") + "\0",
+            }),
+          );
+        }
+
+        const treeHash = existsSync(indexFile)
+          ? (await this.retryLooseObjectWrite(() => this.runGitChecked(["write-tree"], { indexFile })))
+              .toString("utf8")
+              .trim()
+          : EMPTY_TREE_HASH;
+
+        // Pin snapshot tree so git gc cannot drop it
+        await this.runGit(["update-ref", `refs/qharness/trees/${treeHash}`, treeHash], {
+          withWorktree: false,
+        });
+
+        return treeHash;
+      }, true);
+    });
+  }
+
+  async diffFiles(fromTree: string, toTree: string): Promise<FileChangeStat[]> {
+    if (fromTree === toTree) return [];
+    await this.ensureInitialized();
+
+    const [statusBuf, numstatBuf] = await Promise.all([
+      this.runGitChecked(["diff", "--name-status", "--no-renames", "-z", fromTree, toTree], {
+        withWorktree: false,
+      }),
+      this.runGitChecked(["diff", "--numstat", "--no-renames", "-z", fromTree, toTree], {
+        withWorktree: false,
+      }),
+    ]);
+
+    const statusTokens = splitNul(statusBuf);
+    const statMap = new Map<string, { additions: number; deletions: number }>();
+
+    for (const line of splitNul(numstatBuf)) {
+      const [addRaw, delRaw, ...rest] = line.split("\t");
+      const file = rest.join("\t");
+      if (!file) continue;
+      statMap.set(file, {
+        additions: addRaw === "-" ? 0 : Number(addRaw) || 0,
+        deletions: delRaw === "-" ? 0 : Number(delRaw) || 0,
+      });
+    }
+
+    const out: FileChangeStat[] = [];
+    for (let i = 0; i + 1 < statusTokens.length; i += 2) {
+      const code = statusTokens[i]!;
+      const file = statusTokens[i + 1]!;
+      const stats = statMap.get(file) ?? { additions: 0, deletions: 0 };
+      out.push({
+        path: file,
+        status: code.startsWith("A") ? "added" : code.startsWith("D") ? "deleted" : "modified",
+        additions: stats.additions,
+        deletions: stats.deletions,
+      });
+    }
+    return out;
+  }
+
+  async diff(fromTree: string, toTree: string, paths?: string[]): Promise<FileDiffEntry[]> {
+    if (fromTree === toTree) return [];
+    await this.ensureInitialized();
+
+    const files = await this.diffFiles(fromTree, toTree);
+    const filtered = paths ? files.filter((f) => paths.includes(f.path)) : files;
+    if (filtered.length === 0) return [];
+
+    const patchByFile = new Map<string, string>();
+    const batches = this.chunkPaths(filtered.map((f) => f.path));
+
+    for (const batch of batches) {
+      const patchBuf = await this.runGitChecked(
+        [
+          "--literal-pathspecs",
+          "-c",
+          "core.quotepath=false",
+          "diff",
+          "--no-ext-diff",
+          "--no-renames",
+          "--unified=3",
+          fromTree,
+          toTree,
+          "--",
+          ...batch,
+        ],
+        { withWorktree: false },
+      );
+      const rawPatch = patchBuf.toString("utf8");
+      const chunks = rawPatch.split(/(?=^diff --git )/m).filter((c) => c.trim().length > 0);
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i]!;
+        const headerMatch = /^diff --git a\/(.+?) b\/(.+?)\r?\n/.exec(chunk);
+        const targetPath = headerMatch?.[2] ?? batch[i];
+        if (targetPath) {
+          patchByFile.set(targetPath, chunk);
+        }
+      }
+    }
+
+    return filtered.map((entry) => {
+      const patch = patchByFile.get(entry.path) ?? "";
+      const binary = patch.includes("Binary files ") && !patch.includes("@@");
+      return {
+        ...entry,
+        binary,
+        patch: binary ? "" : patch,
+      };
+    });
+  }
+
+  private chunkPaths(paths: string[]): string[][] {
+    const groups: string[][] = [];
+    let current: string[] = [];
+    let len = 0;
+    for (const p of paths) {
+      if (current.length > 0 && len + p.length + 4 > ARGUMENT_BUDGET) {
+        groups.push(current);
+        current = [];
+        len = 0;
+      }
+      current.push(p);
+      len += p.length + 4;
+    }
+    if (current.length > 0) groups.push(current);
+    return groups;
+  }
+
+  /**
+   * Restores ONLY files whose content actually changed between the current worktree snapshot
+   * and targetTree, leaving unchanged files untouched so C++ header mtimes stay intact.
+   */
+  async restoreSelective(targetTree: string, resolver: ZoneResolver): Promise<void> {
+    const currentTree = await this.capture(resolver);
+    if (currentTree === targetTree) return;
+
+    const changes = await this.diffFiles(currentTree, targetTree);
+    const toCheckout: string[] = [];
+    const toDelete: string[] = [];
+
+    for (const ch of changes) {
+      if (!resolver.isSnapshotTracked(ch.path, false)) continue;
+      if (ch.status === "deleted") {
+        toDelete.push(ch.path);
+      } else {
+        toCheckout.push(ch.path);
+      }
+    }
+
+    await this.withLock(async () => {
+      await this.ensureInitialized();
+      if (toCheckout.length > 0) {
+        await this.withTempIndex(async (indexFile) => {
+          await this.runGitChecked(
+            ["checkout", targetTree, "--pathspec-from-file=-", "--pathspec-file-nul"],
+            {
+              indexFile,
+              stdin: toCheckout.map(literalPathspec).join("\0") + "\0",
+            },
+          );
+        }, false);
+      }
+
+      for (const rel of toDelete) {
+        const abs = path.join(this.worktreeRoot, rel);
+        if (existsSync(abs)) {
+          rmSync(abs, { force: true });
+          this.pruneEmptyParents(path.dirname(abs));
+        }
+      }
+    });
+
+    // Re-sync shadow index with restored disk state
+    await this.capture(resolver);
+  }
+
+  /**
+   * Restores specific paths back to their state in `treeHash` (deletes them if absent in `treeHash`).
+   */
+  async restorePaths(treeHash: string, paths: string[]): Promise<void> {
+    if (paths.length === 0) return;
+    await this.withLock(async () => {
+      await this.ensureInitialized();
+      const present = new Set<string>();
+      for (const batch of this.chunkPaths(paths)) {
+        const lsBuf = await this.runGitChecked(
+          ["ls-tree", "-z", treeHash, "--", ...batch.map(literalPathspec)],
+          { withWorktree: false },
+        );
+        for (const rec of splitNul(lsBuf)) {
+          const match = /^\d+\s+\w+\s+[0-9a-f]+\t(.+)$/s.exec(rec);
+          if (match?.[1]) present.add(match[1]);
+        }
+      }
+
+      const toCheckout = paths.filter((p) => present.has(p));
+      const toDelete = paths.filter((p) => !present.has(p));
+
+      if (toCheckout.length > 0) {
+        await this.withTempIndex(async (indexFile) => {
+          await this.runGitChecked(
+            ["checkout", treeHash, "--pathspec-from-file=-", "--pathspec-file-nul"],
+            {
+              indexFile,
+              stdin: toCheckout.map(literalPathspec).join("\0") + "\0",
+            },
+          );
+        }, false);
+      }
+
+      for (const rel of toDelete) {
+        const abs = path.join(this.worktreeRoot, rel);
+        if (existsSync(abs)) {
+          rmSync(abs, { force: true });
+          this.pruneEmptyParents(path.dirname(abs));
+        }
+      }
+    });
+  }
+
+  private pruneEmptyParents(dir: string): void {
+    let cur = path.resolve(dir);
+    while (cur !== this.worktreeRoot && cur.startsWith(this.worktreeRoot + path.sep)) {
+      try {
+        const entries = readdirSync(cur);
+        if (entries.length > 0) break;
+        rmSync(cur, { recursive: true, force: true });
+        cur = path.dirname(cur);
+      } catch {
+        break;
+      }
+    }
+  }
+
+  static computeBlobHash(content: Buffer): string {
+    const header = Buffer.from(`blob ${content.length}\0`, "utf8");
+    return createHash("sha1").update(header).update(content).digest("hex");
+  }
+
+  async getRealGitHead(): Promise<string | null> {
+    if (!existsSync(path.join(this.worktreeRoot, ".git"))) return null;
+    return new Promise((resolve) => {
+      const child = spawn("git", ["rev-parse", "HEAD"], {
+        cwd: this.worktreeRoot,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const chunks: Buffer[] = [];
+      child.stdout.on("data", (c: Buffer) => chunks.push(c));
+      child.on("close", (code) => {
+        if (code !== 0) return resolve(null);
+        const head = Buffer.concat(chunks).toString("utf8").trim();
+        resolve(head || null);
+      });
+      child.on("error", () => resolve(null));
+    });
+  }
+}

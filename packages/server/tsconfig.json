@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "references": [
+    { "path": "../shared" },
+    { "path": "../zone-engine" },
+    { "path": "../runtime-daemon" },
+    { "path": "../agent-core" }
+  ],
+  "include": ["src/**/*.ts"]
+}
