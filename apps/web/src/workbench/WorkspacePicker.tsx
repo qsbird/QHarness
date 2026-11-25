@@ -11,9 +11,10 @@ import {
   Settings2,
 } from "lucide-react";
 import type { ProjectRecord, SessionRecord } from "@qharness/shared";
-import { api } from "../api";
+import { api,req } from "../api";
 import { Dialog } from "./Dialogs";
 import { sessionUrl } from "./connected";
+import { ApprovalSetting } from "./PermissionControls";
 
 export function WorkspacePicker({
   close,
@@ -31,6 +32,15 @@ export function WorkspacePicker({
   const [sessions, setSessions] = useState<SessionRecord[]>([]),
     [loading, setLoading] = useState(true),
     [error, setError] = useState("");
+  const [waiting,setWaiting]=useState<string[]>([]);
+  useEffect(()=>{
+    if(!project)return;
+    let active=true;
+    const load=()=>req<{requests:{sessionId:string}[]}>("/api/permissions?status=pending&projectId="+encodeURIComponent(project.id))
+      .then(r=>{if(active)setWaiting(r.requests.map(q=>q.sessionId));}).catch(e=>{if(active)setError(e.message);});
+    void load();const timer=window.setInterval(load,3000);
+    return ()=>{active=false;window.clearInterval(timer);};
+  },[project]);
   useEffect(() => {
     let selected = true;
     setLoading(true);
@@ -67,9 +77,10 @@ export function WorkspacePicker({
               全部工作区
             </button>
             <strong>{project.name}</strong>
+            <ApprovalSetting projectId={project.id}/>
           </>
         ) : (
-          <a className="workspace-current" href="/">
+          <a className="workspace-current" href="?demo=1">
             <Monitor size={17} />
             <span>
               <strong>sample-cpp-cmake</strong>
@@ -94,7 +105,7 @@ export function WorkspacePicker({
                 sessions.map((s) => (
                   <a key={s.id} href={sessionUrl(s.id)}>
                     <MessagesSquare size={16} />
-                    <span>{s.title}</span>
+                    <span>{s.title}{waiting.includes(s.id)&&<small>需要工具授权</small>}</span>
                     {sessionId === s.id ? <Check size={14} /> : <ChevronRight size={14} />}
                   </a>
                 ))

@@ -125,6 +125,8 @@ export interface ConsensusSpec {
 export interface DevCandidateSummary {
   agentId: string;
   agentName: string;
+  modelId?: string;
+  provider?: AgentProviderKind;
   nodeId: string;
   branchName: string;
   status: "completed" | "failed" | "aborted";
@@ -135,6 +137,26 @@ export interface DevCandidateSummary {
   readonlyViolations: number;
   hygieneWarnings: number;
   fixRound: number;
+  workspacePath?: string;
+  baseTreeHash?: string;
+  treeHash?: string;
+  checks?: CandidateCheck[];
+}
+
+export interface CandidateCheck {
+  name: string;
+  command: string;
+  treeHash: string;
+  exitCode: number;
+  validationError?: string;
+  stdout: string;
+  stderr: string;
+  cwd: string;
+  buildDir: string;
+  tmpDir: string;
+  startedAt:number;
+  completedAt:number;
+  logPath?: string;
 }
 
 export interface ReviewFinding {
@@ -148,6 +170,9 @@ export interface ReviewFinding {
 export interface ReviewVerdict {
   agentId: string;
   agentName: string;
+  modelId?: string;
+  selfReview?: boolean;
+  sameModel?: boolean;
   weight: number;
   candidateNodeId: string;
   verdict: "approve" | "request_changes" | "reject";
@@ -183,7 +208,11 @@ export interface CollectiveDecisionRecord {
   rationale: string;
   spec?: ConsensusSpec;
   proposals?: RequirementProposal[];
+  continuation?: Pick<RunMultiAgentInput,"stages"|"developerAgentIds"|"reviewerAgentIds"|"arbiterAgentId"|"checks"|"maxFixLoops"|"quorumMode">;
   candidates?: DevCandidateSummary[];
+  checkPlan?: Array<{name:string;command:string}>;
+  adoptedChecks?: CandidateCheck[];
+  baselineChecks?: CandidateCheck[];
   tallies?: CandidateTally[];
   fixRoundsUsed?: number;
   humanOverride?: {
@@ -207,6 +236,10 @@ export interface RunMultiAgentInput {
   arbiterAgentId?: string;
   quorumMode?: ConsensusQuorumMode;
   maxFixLoops?: number;
+  checks?: Array<{name:string;command:string}>;
+  /** Explicit user clarification for a requirements-only stop. */
+  clarification?: string;
+  reviseCandidate?: {decisionNodeId:string;candidateId:string};
 }
 
 export interface ResolveDecisionInput {

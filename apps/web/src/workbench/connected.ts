@@ -1,21 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentProfile, FileDiffEntry, TurnMessageRecord, TurnNode } from "@qharness/shared";
-import { api, connectWs } from "../api";
-import { presets, readLocal, saveLocal, type Preset, type StudioTurn, type Task } from "./model";
+import { api, req } from "../api";
+import type { WorkflowPreset, SessionRecord, WsServerEvent } from "@qharness/shared";
+import { type Preset, type StudioTurn, type Task } from "./model";
 
 type SessionData = Awaited<ReturnType<typeof api.getSessionTree>>;
 interface Detail {
   body: string;
   patches: FileDiffEntry[];
+  messages:TurnMessageRecord[];
 }
-interface Workflow {
-  preset: Preset;
-  stage: number;
-}
-const workflowKey = (id: string) => "qharness.workbench.workflow." + id;
 export const sessionUrl = (id: string) => "?session=" + encodeURIComponent(id);
-export function saveWorkflow(id: string, workflow: Workflow) {
-  saveLocal(workflowKey(id), workflow);
+export function presentPreset(p: WorkflowPreset):Preset {
+  return {...p,stages:p.stages.map(s=>s.name),stageIds:p.stages.map(s=>s.id)};
 }
 function assistantText(messages: TurnMessageRecord[]) {
   return messages
@@ -37,9 +34,26 @@ export function useConnectedSession(id: string | null) {
   const [data, setData] = useState<SessionData | null>(null),
     [error, setError] = useState("");
   const [agents, setAgents] = useState<AgentProfile[]>([]);
-  const [workflow, setWorkflow] = useState<Workflow>(() =>
-    readLocal(workflowKey(id ?? ""), { preset: presets[0]!, stage: 0 }),
-  );
+  const [templates,setTemplates]=useState<Preset[]>([]);
+  const cursor=useRef(0);
+  const projectId=data?.project.id;
+  useEffect(()=>{
+    if(!projectId)return;
+    let active=true;
+    void req<{presets:WorkflowPreset[]}>("/api/projects/"+projectId+"/presets").then(r=>{if(active)setTemplates(r.presets.map(presentPreset));}).catch(e=>setError(e.message));
+    return ()=>{active=false;};
+  },[projectId]);
+  async function saveTemplate(p:Preset){
+    const previous=templates.find(t=>t.id===p.id);
+    const stages = p.stages.map((name, index) => {
+      const oldIndex = previous?.stages.indexOf(name) ?? -1;
+      const oldName = previous?.stages[index];
+      const renamed = oldName !== undefined && !p.stages.includes(oldName);
+      return {name, id: previous?.stageIds?.[oldIndex >= 0 ? oldIndex : renamed ? index : -1] ?? crypto.randomUUID()};
+    });
+    const {preset}=await req<{preset:WorkflowPreset}>("/api/projects/"+projectId+"/presets",{method:"POST",body:JSON.stringify({preset:{...p,stages},expectedVersion:previous?.version??0,requestId:crypto.randomUUID()})});
+    setTemplates(prev=>[...prev.filter(x=>x.id!==p.id),presentPreset(preset)]);
+  }
   const [details, setDetails] = useState<Record<string, Detail>>({}),
     [streams, setStreams] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false),
@@ -50,8 +64,12 @@ export function useConnectedSession(id: string | null) {
     if (!id) return;
     const ticket = ++epoch.current;
     const next = await api.getSessionTree(id);
-    if (ticket === epoch.current) {
+    if (ticket === epoch.current && next.eventSeq >= cursor.current) {
       haveTree.current = true;
+      if(next.eventSeq>=cursor.current){
+        cursor.current=next.eventSeq;
+        setStreams(s=>({...s,...next.streams}));
+      }
       setData(next);
       setError("");
     }
@@ -72,26 +90,41 @@ export function useConnectedSession(id: string | null) {
   useEffect(() => {
     if (!id) return;
     let active = true;
-    void refresh().catch((e) => {
-      if (active) setError(String(e.message ?? e));
-    });
     void api
       .listAgents()
       .then((r) => {
         if (active) setAgents(r.agents.filter((a) => a.enabled));
       })
       .catch(() => {});
-    const disconnect = connectWs((e) => {
+    let ws:WebSocket|undefined,retry=0,sync=0;
+    const scheduleRefresh=()=>{clearTimeout(sync);sync=window.setTimeout(()=>{if(active)void refresh().catch(e=>setError(e.message));},40);};
+    const receive = (e:WsServerEvent & {eventSeq?:number}) => {
       if (!active || e.sessionId !== id) return;
+      if(e.eventSeq && e.eventSeq<=cursor.current)return;
+      if(e.eventSeq)cursor.current=e.eventSeq;
       if (e.type === "tree_updated") {
         if (haveTree.current) epoch.current++;
         setData((d) =>
           d ? { ...d, nodes: e.nodes, session: { ...d.session, activeNodeId: e.activeNodeId } } : d,
         );
-      } else if (e.type === "turn_started" || e.type === "turn_completed") updateNode(e.node);
+        scheduleRefresh();
+      } else if (e.type === "turn_started" || e.type === "turn_completed") {updateNode(e.node);scheduleRefresh();}
+      else if(e.type==="workspace_updated"||e.type==="discussion_updated"||e.type==="multi_agent_progress")scheduleRefresh();
       else if (e.type === "assistant_delta")
         setStreams((s) => ({ ...s, [e.nodeId]: (s[e.nodeId] ?? "") + e.delta }));
-    });
+    };
+    const subscribe=()=>{
+      if(!active)return;
+      ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/ws?sessionId="+encodeURIComponent(id)+"&after="+cursor.current);
+      ws.onmessage=event=>{if(typeof event.data==="string")receive(JSON.parse(event.data));};
+      ws.onclose=()=>{if(active)retry=window.setTimeout(subscribe,500);};
+    };
+    const open = () => {
+      void refresh().then(subscribe).catch(e => {
+        if (active) { setError(e.message); retry = window.setTimeout(open, 1200); }
+      });
+    };
+    open();
     const onFocus = () => {
       void refresh().catch(() => {});
     };
@@ -99,7 +132,7 @@ export function useConnectedSession(id: string | null) {
     return () => {
       active = false;
       epoch.current++;
-      disconnect();
+      clearTimeout(retry);clearTimeout(sync);ws?.close();
       window.removeEventListener("focus", onFocus);
     };
   }, [id, refresh, updateNode]);
@@ -118,19 +151,35 @@ export function useConnectedSession(id: string | null) {
       if (!cancelled())
         setDetails((cache) => ({
           ...cache,
-          [nodeId]: { patches: d.diffs, body: assistantText(m.messages) },
+          [nodeId]: { patches: d.diffs, body: assistantText(m.messages),messages:m.messages },
         }));
     },
     [id],
   );
-  async function send(parentId: string | null, prompt: string, agentId?: string, branchName?: string) {
+  async function send(parentId: string | null, prompt: string, agentId?: string, branchName?: string,extra:Partial<import("@qharness/shared").RunTurnInput> & {requestId?:string}={}) {
     if (!id || sendingRef.current || running) return false;
     sendingRef.current = true;
     setSending(true);
+    const receiptKey = "qh.pending-send." + id;
+    const params = { parentId, prompt, agentId, branchName, ...extra };
+    const signature = JSON.stringify(params);
+    let pending = { signature, requestId: crypto.randomUUID(), revision: data?.session.revision };
     try {
-      const res = await api.startTurn(id, { parentId, prompt, agentId, branchName });
+      const saved = JSON.parse(sessionStorage.getItem(receiptKey) ?? "null");
+      if (saved?.signature === signature) pending = saved;
+      sessionStorage.setItem(receiptKey, JSON.stringify(pending));
+    } catch { /* A disabled browser store still permits sending. */ }
+    const clearReceipt = () => { try { sessionStorage.removeItem(receiptKey); } catch {} };
+    try {
+      const res = await api.startTurn(id, { ...params, requestId:pending.requestId, expectedSessionRevision:pending.revision });
       updateNode(res.node);
+      clearReceipt();
+      await refresh().catch(() => {});
       return true;
+    } catch (error) {
+      const status = (error as {status?:number}).status;
+      if (status && status >= 400 && status < 500) clearReceipt();
+      throw error;
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -142,17 +191,19 @@ export function useConnectedSession(id: string | null) {
     epoch.current++;
     setData((d) => (d ? { ...d, nodes: res.nodes, session: res.session } : d));
   }
-  function stage(value: number) {
+  async function stage(value: number,action="set",presetId?:string) {
     if (!id) return;
-    const next = { ...workflow, stage: value };
-    setWorkflow(next);
-    saveWorkflow(id, next);
+    const {session}=await req<{session:SessionRecord}>("/api/sessions/"+id+"/workflow",{method:"PATCH",body:JSON.stringify({stageIndex:value,action,presetId,expectedSessionRevision:data?.session.revision,requestId:crypto.randomUUID()})});
+    setData(d=>d?{...d,session}:d);
   }
   const task: Task | null = data
     ? {
         id: data.session.id,
         title: data.session.title,
-        ...workflow,
+        preset:data.session.workflow?presentPreset(data.session.workflow.preset):{id:"unset",name:"未设置工作流",guide:"",stages:[]},
+        stage:data.session.workflow?.stageIndex??0,
+        stageStatuses:data.session.workflow?.statuses,
+        stageHistory:data.session.workflow?.history,
         head: data.session.activeNodeId,
         turns: data.nodes.map((n): StudioTurn => {
           const detail = details[n.id],
@@ -162,7 +213,12 @@ export function useConnectedSession(id: string | null) {
             n.errorMessage ||
             n.capsule?.summary ||
             (n.status === "running" ? "正在生成回复…" : undefined);
-          return { ...n, body, patches: detail?.patches };
+          const meta=n.contextManifest.turn,a=meta?.anchor;
+          const operation=n.capsule?.operation;
+          const labels={merge:"合并",undo:"撤销",edit_proposal:"小改",adopt_candidate:"采纳候选",apply_to_project:"应用到工程"};
+          const label=operation?labels[operation.kind]:meta?.mode==="discuss"?"双模型讨论":meta?.mode==="edit_proposal"?"小改":meta?.mode==="review"?"评审":a?"局部讨论":undefined;
+          return { ...n,label,relation:operation?(operation.includeCode?"code":"note"):undefined,body:meta?.mode==="discuss"?undefined:meta?.reviewSummary??body, patches: detail?.patches,
+            anchor:a?{nodeId:a.originNodeId,side:a.side,path:a.path,start:a.startLine,end:a.endLine,text:""}:undefined };
         }),
       }
     : null;
@@ -178,7 +234,9 @@ export function useConnectedSession(id: string | null) {
     send,
     checkout,
     stage,
+    templates,saveTemplate,
     inspect,
+    messages:(nodeId:string)=>details[nodeId]?.messages??[],
     stop: () => (id && running ? api.abortTurn(id, running.id) : Promise.resolve()),
   };
 }

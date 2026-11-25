@@ -1,0 +1,86 @@
+.qh-app .candidate-launch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--accent);
+  font-size: 12px;
+}
+.candidate-dialog .studio-dialog {
+  width: min(820px, 100%);
+}
+.candidate-body .candidate-roles,
+.candidate-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+}
+.candidate-roles fieldset,
+.candidate-grid article {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px;
+}
+.candidate-roles legend,
+.candidate-grid strong {
+  font-size: 13px;
+  font-weight: 620;
+}
+.candidate-body .candidate-roles label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin: 5px 0;
+  font-size: 11px;
+}
+.candidate-body .candidate-roles input {
+  width: auto;
+}
+.candidate-body small {
+  display: block;
+  color: var(--muted);
+  font-size: 10px;
+}
+.candidate-body details {
+  font-size: 12px;
+  margin: 7px 0;
+  min-width: 0;
+}
+.candidate-body summary {
+  cursor: pointer;
+}
+.candidate-body pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--sub);
+  padding: 8px;
+  border-radius: 5px;
+  max-height: 250px;
+  overflow: auto;
+  font-size: 11px;
+}
+.candidate-body p {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+.candidate-body select {
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  padding: 6px;
+}
+.candidate-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+@media (max-width: 460px) {
+  .candidate-launch span {
+    display: none;
+  }
+}

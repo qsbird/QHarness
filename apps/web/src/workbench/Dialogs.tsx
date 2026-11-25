@@ -108,7 +108,7 @@ export function NewTaskDialog({
   custom: Preset[];
   close: () => void;
   onCreate: (task: Task) => Promise<void> | void;
-  onSave: (preset: Preset) => void;
+  onSave: (preset: Preset) => Promise<void>|void;
 }) {
   const [title, setTitle] = useState(""),
     [selected, setSelected] = useState(presets[0]!.id);
@@ -117,9 +117,10 @@ export function NewTaskDialog({
   const items = [...presets, ...custom],
     preset = items.find((p) => p.id === selected) ?? presets[0]!;
   const [creating, setCreating] = useState(false);
+  const [error,setError]=useState("");
   function editPreset(p?: Preset) {
-    setEdit(p ? { ...p } : { id: crypto.randomUUID(), name: "", stages: [], guide: "" });
-    setStages(p?.stages.join("、") ?? "");
+    setEdit(p ? { ...p } : {...preset,id:crypto.randomUUID(),version:undefined,name:preset.name+" 副本"});
+    setStages((p??preset).stages.join("、"));
   }
   return (
     <Dialog
@@ -130,7 +131,7 @@ export function NewTaskDialog({
       {edit ? (
         <form
           className="dialog-body"
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
             const next = {
               ...edit,
@@ -142,7 +143,7 @@ export function NewTaskDialog({
               guide: edit.guide.trim(),
             };
             if (!next.name || !next.stages.length) return;
-            onSave(next);
+            try{await onSave(next);}catch(e){setError(e instanceof Error?e.message:String(e)); return;}
             setSelected(next.id);
             setEdit(null);
           }}
@@ -156,6 +157,7 @@ export function NewTaskDialog({
               placeholder="例如：性能调查"
             />
           </label>
+          {error&&<p role="alert">{error}</p>}
           <label>
             阶段顺序
             <input
@@ -272,9 +274,10 @@ export function StageDialog({
 }: {
   task: Task;
   close: () => void;
-  onStage: (i: number) => void;
+  onStage: (i:number,action?:string,presetId?:string) => void;
 }) {
   const [stage, setStage] = useState(task.stage);
+  const [newPreset,setNewPreset]=useState("feature");
   return (
     <Dialog title="任务工作流" icon={<ListChecks size={21} />} close={close}>
       <div className="dialog-body">
@@ -283,6 +286,7 @@ export function StageDialog({
           <p>{task.preset.guide}</p>
         </div>
         <div className="stage-options">
+          {task.preset.id==="unset" && <label>选择预设<select value={newPreset} onChange={e=>setNewPreset(e.target.value)}>{presets.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
           {task.preset.stages.map((s, i) => (
             <button
               key={i}
@@ -298,7 +302,7 @@ export function StageDialog({
                 <Circle size={15} />
               )}
               <span>{s}</span>
-              <small>{i < stage ? "已完成" : i === stage ? "进行中" : "待进行"}</small>
+              <small>{i < stage ? task.stageStatuses?.[i]==="skipped"?"已跳过":"已完成" : i === stage ? "进行中" : "待进行"}</small>
             </button>
           ))}
           <button
@@ -314,10 +318,13 @@ export function StageDialog({
           <button className="outline" onClick={close}>
             取消
           </button>
-          <button className="primary" onClick={() => onStage(stage)}>
+          {stage<task.preset.stages.length && <button className="outline" onClick={()=>onStage(Math.min(task.stage+1,task.preset.stages.length),"skip")}>跳过当前阶段</button>}
+          <button className="primary" onClick={() => onStage(stage,stage<task.stage?"reopen":"set",task.preset.id==="unset"?newPreset:undefined)}>
             保存阶段
           </button>
         </footer>
+        {stage<task.stage&&<p>重新打开后，其后的阶段将回到待进行。</p>}
+        {!!task.stageHistory?.length&&<details><summary>阶段历史</summary>{task.stageHistory.map((h,i)=><p key={i}>{new Date(h.at).toLocaleString()} · {h.stageId} · {h.action}</p>)}</details>}
       </div>
     </Dialog>
   );

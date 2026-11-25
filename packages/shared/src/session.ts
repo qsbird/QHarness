@@ -9,6 +9,7 @@ export interface ContextNodeSelection {
 }
 
 export interface ContextManifest {
+  turn?: import("./workbench-turns.js").WorkbenchTurnMetadata;
   inheritedNodes: ContextNodeSelection[];
   /** Relative artifact filenames inside external scratch/artifacts */
   pinnedArtifacts: string[];
@@ -17,6 +18,7 @@ export interface ContextManifest {
 }
 
 export interface TurnCapsule {
+  operation?: {id: string; kind: import("./operations.js").OperationKind; sourceNodeId: string; includeCode: boolean; selection?: import("./workbench-turns.js").ResultSelection};
   summary: string;
   decisions: string[];
   touchedFiles: string[];
@@ -74,6 +76,7 @@ export type TurnKind =
 export type TurnStatus = "running" | "completed" | "failed" | "aborted";
 
 export interface TurnNode {
+  stageAtStart?: string;
   id: string;
   sessionId: string;
   parentId: string | null;

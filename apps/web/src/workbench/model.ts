@@ -3,6 +3,9 @@ import type { FileDiffEntry, TurnNode } from "@qharness/shared";
 export const sourcePath = "src/calculator.cpp";
 export type Choice = "A" | "B" | "A+B";
 export interface Preset {
+  version?: number;
+  stageIds?: string[];
+  checks?: {name:string;command:string}[];
   id: string;
   name: string;
   stages: string[];
@@ -54,6 +57,8 @@ export interface StudioTurn extends TurnNode {
   relation?: "note" | "code";
 }
 export interface Task {
+  stageStatuses?: string[];
+  stageHistory?: {at:number; stageId:string|null; action:string}[];
   id: string;
   title: string;
   preset: Preset;

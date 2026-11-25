@@ -27,7 +27,9 @@ export interface RunAcpAgentTurnOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   callbacks?: LoopCallbacks;
+  requestApproval?: (tool: AcpApprovalTool, signal:AbortSignal)=>Promise<"allow_once"|"deny"|"policy">;
 }
+export interface AcpApprovalTool {toolCallId:string;kind:string;title:string;paths:string[];canAllowOnce:boolean}
 
 interface JsonRpcResponse {
   jsonrpc?: string;
@@ -152,6 +154,7 @@ export async function runAcpAgentTurn(
   const args = options.args && options.args.length > 0 ? options.args : ["acp"];
   const timeoutMs = options.timeoutMs ?? 600_000;
   const cwdAbs = path.resolve(options.cwd);
+  const approvalLifetime=new AbortController();
 
   const userMsg: UserMessage = {
     role: "user",
@@ -266,15 +269,19 @@ export async function runAcpAgentTurn(
     });
   });
 
-  const handlePermissionRequest = (id: string | number | null, params: Record<string, unknown>) => {
-    const toolCall = (params.toolCall && typeof params.toolCall === "object"
-      ? (params.toolCall as Record<string, unknown>)
-      : {}) as Record<string, unknown>;
+  const handlePermissionRequest = async (
+    id: string | number | null,
+    params: Record<string, unknown>,
+  ) => {
+    const toolCall = (
+      params.toolCall && typeof params.toolCall === "object"
+        ? (params.toolCall as Record<string, unknown>)
+        : {}
+    ) as Record<string, unknown>;
     const toolKind = String(toolCall.kind ?? "other").toLowerCase();
     const rawOptions = Array.isArray(params.options) ? params.options : [];
 
-    let allowed =
-      options.permissionMode === "workspace" || READ_ONLY_ACP_KINDS.has(toolKind);
+    let allowed = options.permissionMode === "workspace" || READ_ONLY_ACP_KINDS.has(toolKind);
 
     // Block workspace edits if any explicit location targets a readonly or hidden zone path
     if (allowed && options.permissionMode === "workspace" && options.zoneResolver) {
@@ -284,26 +291,59 @@ export async function runAcpAgentTurn(
         if (!loc || typeof loc !== "object") continue;
         const rawPath = (loc as Record<string, unknown>).path;
         if (typeof rawPath !== "string" || !rawPath.trim()) continue;
-        const absLoc = path.isAbsolute(rawPath)
-          ? path.resolve(rawPath)
-          : path.resolve(cwdAbs, rawPath);
+        const absLoc = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwdAbs, rawPath);
         const rel = path.relative(cwdAbs, absLoc);
-        if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
-          const relPosix = (rel || ".").replaceAll("\\", "/");
-          const zoneRes = options.zoneResolver.resolve(relPosix, false);
-          if (zoneRes.zone === "hidden" || (isMutationKind && zoneRes.zone === "readonly")) {
-            allowed = false;
-            break;
-          }
+        if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+          allowed = false;
+          break;
+        }
+        const relPosix = (rel || ".").replaceAll("\\", "/");
+        const zoneRes = options.zoneResolver.resolve(relPosix, false);
+        if (zoneRes.zone === "hidden" || (isMutationKind && zoneRes.zone === "readonly")) {
+          allowed = false;
+          break;
         }
       }
     }
 
+    let once = false;
+    if (
+      allowed &&
+      options.requestApproval &&
+      options.permissionMode === "workspace" &&
+      !READ_ONLY_ACP_KINDS.has(toolKind)
+    ) {
+      const paths = (Array.isArray(toolCall.locations) ? toolCall.locations : []).flatMap((l) =>
+        l && typeof l === "object" && typeof l.path === "string" ? [l.path] : [],
+      );
+      const signal = options.signal
+        ? AbortSignal.any([options.signal, approvalLifetime.signal])
+        : approvalLifetime.signal;
+      if (signal.aborted) return;
+      const canAllowOnce = rawOptions.some(
+        (o) => o?.kind === "allow_once" && typeof o.optionId === "string",
+      );
+      const answer = await options
+        .requestApproval(
+          {
+            toolCallId: String(toolCall.toolCallId ?? id ?? ""),
+            kind: toolKind,
+            title: String(toolCall.title ?? toolKind),
+            paths,
+            canAllowOnce,
+          },
+          signal,
+        )
+        .catch(() => "deny");
+      if (signal.aborted) return;
+      once = answer === "allow_once";
+      allowed = answer !== "deny";
+    }
     if (allowed) {
       const allowOpt = rawOptions.find((o) => {
         if (!o || typeof o !== "object") return false;
         const kind = String((o as Record<string, unknown>).kind ?? "");
-        return kind === "allow_once" || kind === "allow_always";
+        return kind === "allow_once" || (!once && kind === "allow_always");
       }) as Record<string, unknown> | undefined;
 
       if (allowOpt && typeof allowOpt.optionId === "string") {
@@ -404,7 +444,7 @@ export async function runAcpAgentTurn(
     if (msg.id !== undefined && typeof msg.method === "string") {
       const params = msg.params ?? {};
       if (msg.method === "session/request_permission") {
-        handlePermissionRequest(msg.id, params);
+        void handlePermissionRequest(msg.id, params).catch(rejectAllPending);
       } else {
         writeLine({
           jsonrpc: "2.0",
@@ -493,6 +533,7 @@ export async function runAcpAgentTurn(
     status = cancelled ? "aborted" : "failed";
     errorMessage = err instanceof Error ? err.message : String(err);
   } finally {
+    approvalLifetime.abort();
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", onAbort);
     try {

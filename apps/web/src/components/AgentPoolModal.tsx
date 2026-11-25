@@ -10,7 +10,7 @@ import type {
   OAuthProviderStatus,
   UpdateAgentProfileInput,
 } from "@qharness/shared";
-import { api } from "../api.js";
+import { api, req } from "../api.js";
 
 interface AgentPoolModalProps {
   agents: AgentProfile[];
@@ -83,6 +83,14 @@ const ALL_ROLES: Array<{ id: AgentRole; label: string }> = [
 ];
 
 export function AgentPoolModal(props: AgentPoolModalProps) {
+  const [diagnostics,setDiagnostics]=useState<Record<string,string>>({});
+  async function testConnection(id:string) {
+    setDiagnostics(prev=>({...prev,[id]:"测试中…"}));
+    try{
+      const result=await req<{elapsedMs:number}>("/api/agents/"+encodeURIComponent(id)+"/test",{method:"POST"});
+      setDiagnostics(prev=>({...prev,[id]:"已连接 · "+(result.elapsedMs/1000).toFixed(1)+" 秒"}));
+    }catch(error){setDiagnostics(prev=>({...prev,[id]:(error as Error).message}));}
+  }
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [provider, setProvider] = useState<AgentProviderKind>("deepseek");
@@ -479,6 +487,7 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                   </div>
 
                   <div className="node-actions">
+                    <button className="btn btn-xs" disabled={diagnostics[agent.id]==="测试中…"} onClick={()=>void testConnection(agent.id)}>测试连接</button>
                     <button className="btn btn-xs" onClick={() => loadForEdit(agent)}>
                       编辑
                     </button>
@@ -490,6 +499,7 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                       删除
                     </button>
                   </div>
+                  {diagnostics[agent.id]&&<small role="status">{diagnostics[agent.id]}</small>}
                 </div>
               ))}
             </div>

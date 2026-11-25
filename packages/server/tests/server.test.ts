@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { type AssistantMessage, AssistantMessageEventStream } from "@earendil-works/pi-ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QStreamFn } from "@qharness/agent-core";
 import { createQHarnessServer } from "../src/index.js";
 
@@ -164,21 +164,38 @@ describe("SessionTreeService & HTTP Server E2E", () => {
       const rootNodeId = created.session.activeNodeId;
 
       // 2. Run Turn 1
-      const turn1 = await app.service.startTurn(sessionId, {
+      const firstInput = {
+        requestId: "annotate-once",
         parentId: rootNodeId,
         prompt: "Annotate calculator.cpp sub()",
-      });
-      const done1 = await turn1.completion;
+      };
+      const sendFirst = async () => {
+        const response = await fetch(url + "/api/sessions/" + sessionId + "/turns", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(firstInput),
+        });
+        expect(response.status).toBe(202);
+        return (await response.json()).node.id as string;
+      };
+      const [firstId, replayId] = await Promise.all([sendFirst(), sendFirst()]);
+      expect(replayId).toBe(firstId);
+      await vi.waitFor(() => expect(app.service.db.getTurnNode(firstId)?.status).toBe("completed"), {timeout:30000});
+      const done1 = app.service.db.getTurnNode(firstId)!;
+      expect(app.service.db.listTurnNodes(sessionId)).toHaveLength(2);
       expect(done1.status).toBe("completed");
       expect(done1.codeState?.changedFiles.map((f) => f.path)).toEqual(["src/calculator.cpp"]);
 
+      const taskRoot=(await app.service.getTaskRuntime(sessionId)).rootPath;
+      expect(taskRoot).not.toBe(repoDir);
+      expect(readFileSync(path.join(repoDir,"src/calculator.cpp"),"utf8")).not.toContain("branch-a-turn1");
       // 3. Simulate manual human edit in workspace, then checkout back to rootNodeId
-      writeFileSync(path.join(repoDir, "src", "main.cpp"), "// manual human edit\n");
+      writeFileSync(path.join(taskRoot, "src", "main.cpp"), "// manual human edit\n");
       const co = await app.service.checkoutNode(sessionId, rootNodeId);
       expect(co.autoCapturedHumanNode).not.toBeNull();
       expect(co.autoCapturedHumanNode?.kind).toBe("human_edit");
       // Disk matches rootNodeId again
-      expect(readFileSync(path.join(repoDir, "src", "main.cpp"), "utf8")).not.toContain(
+      expect(readFileSync(path.join(taskRoot, "src", "main.cpp"), "utf8")).not.toContain(
         "manual human edit",
       );
 
@@ -209,12 +226,18 @@ describe("SessionTreeService & HTTP Server E2E", () => {
       // 6. Checkout Turn 1 and promote ONLY workspace change to real Git
       await app.service.checkoutNode(sessionId, done1.id);
       writeFileSync(path.join(repoDir, "src", "ignored.obj"), "scratch-obj");
+      writeFileSync(path.join(repoDir,"src","staged.cpp"),"// unrelated staged edit");
+      git(["add","src/staged.cpp"]);
+      writeFileSync(path.join(repoDir,"src","main.cpp"),"// user-owned unstaged edit");
       const commitRes = await app.service.promoteToRealGit(
         sessionId,
         done1.id,
         "feat: annotate calculator sub",
       );
       expect(commitRes.committedPaths).toEqual(["src/calculator.cpp"]);
+      expect(git(["diff","--cached","--name-only"]).stdout.trim()).toBe("src/staged.cpp");
+      expect(readFileSync(path.join(repoDir,"src","main.cpp"),"utf8")).toBe("// user-owned unstaged edit");
+      expect(readFileSync(path.join(repoDir,"src","calculator.cpp"),"utf8")).toContain("branch-a-turn1");
       expect(commitRes.commitHash).toMatch(/^[0-9a-f]{40}$/);
     } finally {
       await app.close();
@@ -228,6 +251,7 @@ describe("SessionTreeService & HTTP Server E2E", () => {
     const dataDir = path.join(base, "data");
     cpSync(fixtureDir, repoDir, { recursive: true });
 
+    let followUpContext="";
     const createAgentRuntime = (agent: { id: string; name: string }) => {
       const streamFn: QStreamFn = (_model, context) => {
         const lastMsg = context.messages[context.messages.length - 1]!;
@@ -236,6 +260,7 @@ describe("SessionTreeService & HTTP Server E2E", () => {
             ? lastMsg.content
             : JSON.stringify(lastMsg.content);
 
+        if(lastMsg.role==="user"&&lastText.includes("已采纳的接口依据"))followUpContext=JSON.stringify(context.messages);
         // Step 1 of developer: call edit_file; step 2 (after toolResult): stop
         if (lastMsg.role === "user" && lastText.includes("独立盲审以下需求")) {
           return streamResponse({
@@ -265,7 +290,8 @@ describe("SessionTreeService & HTTP Server E2E", () => {
         }
 
         if (lastMsg.role === "user" && lastText.includes("请盲审以下候选提交")) {
-          const isSecondCand = lastText.includes("第二开发工程师");
+          const isFirstCand = lastText.includes("ma-dev-1");
+          expect(lastText).not.toContain("第二开发工程师");
           return streamResponse({
             role: "assistant",
             content: [
@@ -273,8 +299,8 @@ describe("SessionTreeService & HTTP Server E2E", () => {
                 type: "text",
                 text: JSON.stringify({
                   verdict: "approve",
-                  score: isSecondCand ? 95 : 80,
-                  summary: isSecondCand ? "Cleaner variant" : "Acceptable",
+                  score: isFirstCand ? 95 : 80,
+                  summary: isFirstCand ? "Cleaner variant" : "Acceptable",
                   findings: [],
                 }),
               },
@@ -408,6 +434,14 @@ describe("SessionTreeService & HTTP Server E2E", () => {
           stages: ["requirements", "development", "review"],
           quorumMode: "weighted",
           maxFixLoops: 0,
+          checks:[{name:"构建与测试",command:[
+            'cmake -S . -B "$env:QHARNESS_SCRATCH_BUILD" -G "Visual Studio 17 2022" -A x64',
+            'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+            'cmake --build "$env:QHARNESS_SCRATCH_BUILD" --config Debug',
+            'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+            'ctest --test-dir "$env:QHARNESS_SCRATCH_BUILD" -C Debug --output-on-failure',
+            'exit $LASTEXITCODE'
+          ].join("; ")},{name:"检查候选实现",command:'Start-Sleep -Milliseconds 900; if ((Get-Content src/calculator.cpp -Raw) -match "ma-dev-1") { Write-Output "candidate A failed"; exit 1 }; exit 0'}],
         }),
       });
       expect(maStartRes.status).toBe(202);
@@ -416,38 +450,74 @@ describe("SessionTreeService & HTTP Server E2E", () => {
 
       expect(decisionNode).not.toBeNull();
       expect(decisionNode!.kind).toBe("consensus_decision");
-      expect(decisionNode!.multiAgent?.outcome).toBe("approved");
-      expect(decisionNode!.multiAgent?.winningAgentName).toBe("第二开发工程师");
-      expect(decisionNode!.secondaryParentIds).toHaveLength(1);
+      expect(decisionNode!.multiAgent?.outcome).toBe("needs_human");
+      const [a,b] = decisionNode!.multiAgent!.candidates!;
+      expect(decisionNode!.multiAgent?.winningCandidateNodeId).toBe(a!.nodeId);
+      expect(a!.checks?.[0]?.stdout).toContain("100% tests passed");
+      expect(b!.checks?.[0]?.stdout).toContain("100% tests passed");
+      expect(a!.checks?.at(-1)?.exitCode).toBe(1);
+      expect(Math.min(a!.checks![0]!.completedAt,b!.checks![0]!.completedAt)).toBeGreaterThan(Math.max(a!.checks![0]!.startedAt,b!.checks![0]!.startedAt));
+      expect(b!.checks?.[0]?.exitCode).toBe(0);
+      expect(a!.baseTreeHash).toBe(b!.baseTreeHash);
+      expect(a!.workspacePath).not.toBe(b!.workspacePath);
+      expect(a!.checks![0]!.buildDir).not.toBe(b!.checks![0]!.buildDir);
+      expect(a!.checks![0]!.tmpDir).not.toBe(b!.checks![0]!.tmpDir);
+      expect(decisionNode!.secondaryParentIds).toHaveLength(2);
       expect(decisionNode!.multiAgent?.proposals).toHaveLength(2);
-      expect(decisionNode!.multiAgent?.candidates).toHaveLength(2);
       expect(decisionNode!.multiAgent?.tallies).toHaveLength(2);
-
-      // Workspace disk must match winning candidate #2
-      expect(readFileSync(path.join(repoDir, "src", "calculator.cpp"), "utf8")).toContain(
-        "// ma-dev-2",
-      );
+      const taskRuntime=await app.service.getTaskRuntime(sessionId);
+      expect(app.service.getSessionTree(sessionId).session.activeNodeId).toBe(createProjRes.session.activeNodeId);
+      expect(readFileSync(path.join(taskRuntime.rootPath,"src/calculator.cpp"),"utf8")).not.toContain("ma-dev-");
+      expect(readFileSync(path.join(repoDir,"src/calculator.cpp"),"utf8")).not.toContain("ma-dev-");
 
       // Spec artifact written cleanly to /scratch/artifacts (never workspace)
       const artifacts = await app.service.listArtifacts(createProjRes.project.id);
       expect(artifacts.some((a) => a.name.startsWith("consensus-spec-"))).toBe(true);
 
-      // 4. Human override adopts alternate candidate #1 over HTTP
-      const dev1CandidateId = decisionNode!.secondaryParentIds![0]!;
+      const amend=await app.service.startMultiAgentRun(sessionId,{
+        parentId:createProjRes.session.activeNodeId,prompt:"Refine candidate B's annotation",
+        stages:["development","review"],reviseCandidate:{decisionNodeId:decisionNode!.id,candidateId:b!.nodeId},
+      });
+      const amended=await amend.completion;
+      const history=amended.multiAgent!.candidates!;
+      expect(history.map(c=>c.nodeId).slice(0,2)).toEqual([a!.nodeId,b!.nodeId]);
+      expect(history).toHaveLength(3);
+      const updated=history[2]!;
+      expect(updated.agentId).toBe(b!.agentId);
+      expect(updated.fixRound).toBe(1);
+      expect(updated.treeHash).not.toBe(b!.treeHash);
+      expect(app.service.db.getTurnNode(updated.nodeId)?.parentId).toBe(b!.nodeId);
+      expect(updated.checks![0]!.treeHash).toBe(updated.treeHash);
+      expect(updated.checks![0]!.stdout).toContain("100% tests passed");
+      expect(history[0]!.checks).toEqual(a!.checks);
+      expect(history[1]!.checks).toEqual(b!.checks);
+      expect(app.service.db.getTurnNode(b!.nodeId)?.multiAgent?.candidates?.[0]?.checks).toEqual(b!.checks);
+      expect(app.service.getSessionTree(sessionId).session.activeNodeId).toBe(createProjRes.session.activeNodeId);
+
+      // Adopt passing B even though the reviewers ranked A first.
       const resolveRes = await fetch(`${url}/api/sessions/${sessionId}/decisions/resolve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           decisionNodeId: decisionNode!.id,
           action: "adopt_candidate",
-          candidateNodeId: dev1CandidateId,
-          note: "Prefer candidate 1",
+          candidateNodeId: b!.nodeId,
+          note: "Prefer the validated candidate",
         }),
       });
       expect(resolveRes.status).toBe(200);
-      expect(readFileSync(path.join(repoDir, "src", "calculator.cpp"), "utf8")).toContain(
-        "// ma-dev-1",
-      );
+      const adoption=(await resolveRes.json()).node;
+      expect(adoption.codeState.postTreeHash).toBe(b!.treeHash);
+      expect(adoption.multiAgent.winningCandidateNodeId).toBe(b!.nodeId);
+      expect(adoption.multiAgent.rationale).toContain(b!.agentName);
+      expect(adoption.multiAgent.adoptedChecks[0].treeHash).toBe(b!.treeHash);
+      expect(readFileSync(path.join(taskRuntime.rootPath,"src/calculator.cpp"),"utf8")).toContain("ma-dev-2");
+      expect(readFileSync(path.join(repoDir,"src/calculator.cpp"),"utf8")).not.toContain("ma-dev-");
+      const follow=await app.service.startTurn(sessionId,{parentId:adoption.id,prompt:"已采纳的接口依据是什么？"});
+      await follow.completion;
+      expect(followUpContext).toContain("Implemented by "+b!.agentName);
+      expect(followUpContext).not.toContain("Implemented by "+a!.agentName);
+
     } finally {
       await app.close();
     }
@@ -736,6 +806,7 @@ rl.on("line", (line) => {
           }),
         })
       ).json()) as { node: { id: string } };
+      const taskRoot=(await app.service.getTaskRuntime(projRes.session.id)).rootPath;
       const doneAcpTurn = await app.service.waitForTurn(turnStart.node.id);
       expect(doneAcpTurn?.status).toBe("completed");
       expect(
@@ -744,9 +815,9 @@ rl.on("line", (line) => {
         ),
       ).toBe(true);
       expect(
-        readFileSync(path.join(repoDir, "third_party/mini_math/math_const.h"), "utf8"),
+        readFileSync(path.join(taskRoot, "third_party/mini_math/math_const.h"), "utf8"),
       ).not.toContain("TAMPERED_BY_ACP");
-      expect(readFileSync(path.join(repoDir, "src/calculator.cpp"), "utf8")).toContain(
+      expect(readFileSync(path.join(taskRoot, "src/calculator.cpp"), "utf8")).toContain(
         "// acp-valid-edit",
       );
 
@@ -759,6 +830,7 @@ rl.on("line", (line) => {
             parentId: doneAcpTurn!.id,
             prompt: "Collaborate via Codex + agy Gemini",
             stages: ["requirements", "development", "review"],
+            checks:[],
             analystAgentIds: [agyAgent.id],
             developerAgentIds: [codexAgent.id],
             reviewerAgentIds: [agyAgent.id],
@@ -770,10 +842,12 @@ rl.on("line", (line) => {
       ).json()) as { runId: string };
       const decisionNode = await app.service.waitForMultiAgentRun(maStart.runId);
       expect(decisionNode?.kind).toBe("consensus_decision");
-      expect(decisionNode?.multiAgent?.outcome).toBe("approved");
+      expect(decisionNode?.multiAgent?.outcome).toBe("needs_human");
       expect(decisionNode?.multiAgent?.proposals?.[0]?.agentName).toBe(agyAgent.name);
       expect(decisionNode?.multiAgent?.tallies?.[0]?.verdicts[0]?.agentName).toBe(agyAgent.name);
-      expect(readFileSync(path.join(repoDir, "src/calculator.cpp"), "utf8")).toContain(
+      await app.service.resolveDecision(projRes.session.id,{decisionNodeId:decisionNode!.id,action:"approve_as_is"});
+      expect(readFileSync(path.join(repoDir,"src/calculator.cpp"),"utf8")).not.toContain("codex-impl");
+      expect(readFileSync(path.join(taskRoot, "src/calculator.cpp"), "utf8")).toContain(
         "// codex-impl",
       );
 

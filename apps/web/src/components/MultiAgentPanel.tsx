@@ -213,12 +213,12 @@ export function MultiAgentPanel(props: MultiAgentPanelProps) {
                       )}
                       {isWinner && (
                         <span className="badge badge-workspace" style={{ marginLeft: 4 }}>
-                          当前胜出
+                          {decision.humanOverride?.decision === "approve" ? "人工采纳" : "模型推荐"}
                         </span>
                       )}
                     </span>
 
-                    {props.inspectedNode?.kind === "consensus_decision" && !isWinner && (
+                    {props.inspectedNode?.kind === "consensus_decision" && cand.status === "completed" && !decision.humanOverride && (
                       <button
                         className="btn btn-xs btn-primary"
                         onClick={() =>
@@ -241,6 +241,11 @@ export function MultiAgentPanel(props: MultiAgentPanelProps) {
                     {tally &&
                       ` · 通过率 ${Math.round(tally.approvalRatio * 100)}% (${tally.approveCount}/${tally.reviewerCount}) · 均分 ${tally.averageScore} · blocker ${tally.blockerCount}`}
                   </div>
+                  <p>{cand.summary}</p>
+                  {cand.checks?.length ? cand.checks.map((check,i)=>
+                    <details key={i}><summary>{check.exitCode===0&&!check.validationError?"通过":"失败"} · {check.name} · {check.treeHash.slice(0,8)}</summary>
+                      <pre className="pre-wrap">{[check.command,check.cwd,"exit "+check.exitCode,check.validationError,check.stdout,check.stderr,check.logPath].filter(Boolean).join("\n")}</pre>
+                    </details>):<small>尚无检查记录</small>}
                 </div>
               );
             })}

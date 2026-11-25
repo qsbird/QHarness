@@ -3,6 +3,7 @@ node_modules/
 dist/
 coverage/
 .qharness-data/
+.qh-qa-*/
 .env
 .env.*
 *.db

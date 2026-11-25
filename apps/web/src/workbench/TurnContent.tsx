@@ -64,8 +64,19 @@ interface DiffProps {
   onPick?: (anchor: Anchor) => void;
   onReview?: () => void;
   heading?: string;
+  discussions?: { id: string; anchor: Anchor }[];
+  onInspect?: (id: string) => void;
 }
-export function Diffs({ nodeId, patches, anchor, onPick, onReview, heading = "本轮改动" }: DiffProps) {
+export function Diffs({
+  nodeId,
+  patches,
+  anchor,
+  onPick,
+  onReview,
+  discussions = [],
+  onInspect,
+  heading = "本轮改动",
+}: DiffProps) {
   const [closed, setClosed] = useState<string[]>([]);
   const Row = onPick ? "button" : "div";
   if (!patches.length)
@@ -131,6 +142,10 @@ export function Diffs({ nodeId, patches, anchor, onPick, onReview, heading = "�
                         num !== undefined &&
                         num >= anchor.start &&
                         num <= anchor.end;
+                      const related = discussions.filter(
+                        ({ anchor: a }) =>
+                          a.path === file.path && a.start === (a.side === "old" ? r.old : r.next),
+                      );
                       return (
                         <Fragment key={i}>
                           {i > 0 && rows[i - 1]?.hunk !== r.hunk && <div className="hunk-gap">···</div>}
@@ -154,6 +169,20 @@ export function Diffs({ nodeId, patches, anchor, onPick, onReview, heading = "�
                               <Syntax line={r.text} />
                             </code>
                           </Row>
+                          {related.length > 0 && (
+                            <details className="code-discussions">
+                              <summary>{related.length} 条选区讨论</summary>
+                              {related.map((item, index) => (
+                                <button
+                                  key={item.id}
+                                  className="quiet-link"
+                                  onClick={() => onInspect?.(item.id)}
+                                >
+                                  讨论 {index + 1} · L{item.anchor.start}–{item.anchor.end}
+                                </button>
+                              ))}
+                            </details>
+                          )}
                         </Fragment>
                       );
                     })}
@@ -174,8 +203,16 @@ interface DiscussProps {
   onStop: () => void;
   onRetry: () => void;
   editable: boolean;
+  onSkip: () => void;
 }
-export function DiscussCard({ discussion: d, onChoose, onStop, onRetry, editable }: DiscussProps) {
+export function DiscussCard({
+  discussion: d,
+  onChoose,
+  onStop,
+  onRetry,
+  editable,
+  onSkip,
+}: DiscussProps) {
   const [showOriginal, setShowOriginal] = useState(false);
   const answers = answersFor(d);
   return (
@@ -257,6 +294,7 @@ export function DiscussCard({ discussion: d, onChoose, onStop, onRetry, editable
                 <span>{c}</span>
               </button>
             ))}
+            {editable && !d.choice && <button onClick={onSkip}>直接继续</button>}
           </div>
         </>
       )}

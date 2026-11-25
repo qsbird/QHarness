@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { migrateWorkbench } from "./workbench-store.js";
 import { DEFAULT_DEEPSEEK_SETTINGS } from "@qharness/agent-core";
 import { getDefaultQHarnessDataDir } from "@qharness/runtime-daemon";
 import type {
@@ -183,6 +184,7 @@ export class QHarnessDb {
       this.db.exec("ALTER TABLE agent_profiles ADD COLUMN cli_args_json TEXT;");
     }
 
+    migrateWorkbench(this.db);
     this.seedDefaultAgentsIfEmpty();
   }
 
@@ -263,6 +265,8 @@ export class QHarnessDb {
 
   private parseSession(row: Record<string, unknown>): SessionRecord {
     return {
+      revision: Number(row.revision ?? 0),
+      workflow: row.workflow_json ? JSON.parse(String(row.workflow_json)) : undefined,
       id: String(row.id),
       projectId: String(row.project_id),
       title: String(row.title),
@@ -271,9 +275,13 @@ export class QHarnessDb {
       createdAt: Number(row.created_at),
     };
   }
+  taskMaterials(sessionId:string):string {
+    return this.db.prepare("SELECT name,hash,contents FROM wb_attachments a WHERE session_id=? AND rowid=(SELECT max(rowid) FROM wb_attachments WHERE session_id=a.session_id AND name=a.name) ORDER BY name").all(sessionId).map(r=>"[附件 "+r.name+" sha256="+r.hash+"]\n"+r.contents).join("\n\n");
+  }
 
   private parseNode(row: Record<string, unknown>): TurnNode {
     return {
+      stageAtStart: row.stage_at_start ? String(row.stage_at_start) : undefined,
       id: String(row.id),
       sessionId: String(row.session_id),
       parentId: row.parent_id ? String(row.parent_id) : null,
@@ -370,8 +378,8 @@ export class QHarnessDb {
   insertSession(session: SessionRecord): void {
     this.db
       .prepare(
-        `INSERT INTO sessions (id, project_id, title, active_node_id, active_branch_name, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (id, project_id, title, active_node_id, active_branch_name, created_at, workflow_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -380,6 +388,7 @@ export class QHarnessDb {
         session.activeNodeId,
         session.activeBranchName,
         session.createdAt,
+        session.workflow ? JSON.stringify(session.workflow) : null,
       );
   }
 

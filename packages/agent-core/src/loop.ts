@@ -18,6 +18,7 @@ import type { QStreamFn } from "./deepseek.js";
 import type { QToolDefinition } from "./tools.js";
 
 export interface LoopCallbacks {
+  onRecorded?: (message: PersistedMessageDraft) => void;
   onStepStart?: (step: number, maxSteps: number) => void;
   onThinkingDelta?: (delta: string) => void;
   onTextDelta?: (delta: string) => void;
@@ -73,10 +74,11 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
   // Separate inherited transcript from the current user message so we record ONLY this turn's new messages
   const workingMessages: Message[] = [...options.initialContext.messages];
   const recorded: PersistedMessageDraft[] = [];
+  const record = (message:PersistedMessageDraft) => { recorded.push(message); options.callbacks?.onRecorded?.(message); };
 
   const lastInitial = workingMessages[workingMessages.length - 1];
   if (lastInitial && lastInitial.role === "user") {
-    recorded.push({ role: "user", payload: lastInitial });
+    record({ role: "user", payload: lastInitial });
   }
 
   const usage: TurnUsage = {
@@ -103,21 +105,28 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
       messages: workingMessages,
     };
 
-    const stream = await options.streamFn(options.model, reqContext, {
-      signal: options.signal,
+    const signal=options.signal;
+    signal?.throwIfAborted();
+    let rejectAborted:()=>void=()=>{};
+    const cancelled=new Promise<never>((_,reject)=>{
+      rejectAborted=()=>reject(signal?.reason);
+      signal?.addEventListener("abort",rejectAborted,{once:true});
+      if(signal?.aborted)rejectAborted();
     });
-
-    for await (const event of stream) {
-      if (event.type === "thinking_delta") {
-        options.callbacks?.onThinkingDelta?.(event.delta);
-      } else if (event.type === "text_delta") {
-        options.callbacks?.onTextDelta?.(event.delta);
+    const read=async()=>{
+      const stream=await options.streamFn(options.model,reqContext,{signal});
+      for await(const event of stream){
+        signal?.throwIfAborted();
+        if(event.type==="thinking_delta")options.callbacks?.onThinkingDelta?.(event.delta);
+        if(event.type==="text_delta")options.callbacks?.onTextDelta?.(event.delta);
       }
-    }
-
-    const assistantMsg: AssistantMessage = await stream.result();
+      return stream.result();
+    };
+    let assistantMsg:AssistantMessage;
+    try{assistantMsg=await Promise.race([read(),cancelled]);}
+    finally{signal?.removeEventListener("abort",rejectAborted);}
     workingMessages.push(assistantMsg);
-    recorded.push({ role: "assistant", payload: assistantMsg });
+    record({ role: "assistant", payload: assistantMsg });
 
     usage.inputTokens += assistantMsg.usage?.input ?? 0;
     usage.outputTokens += assistantMsg.usage?.output ?? 0;
@@ -153,7 +162,7 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
         timestamp: Date.now(),
       };
       workingMessages.push(steerMsg);
-      recorded.push({ role: "user", payload: steerMsg });
+      record({ role: "user", payload: steerMsg });
     }
 
     const assistantMsg = await invokeAssistantStep();
@@ -234,7 +243,7 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
       };
 
       workingMessages.push(toolResultMsg);
-      recorded.push({
+      record({
         role: "toolResult",
         payload: toolResultMsg,
         ...(fileHashes ? { fileHashes } : {}),
@@ -265,7 +274,7 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
         timestamp: Date.now(),
       };
       workingMessages.push(wrapUpNotice);
-      recorded.push({ role: "user", payload: wrapUpNotice });
+      record({ role: "user", payload: wrapUpNotice });
 
       const wrapUpMsg = await invokeAssistantStep();
       if (wrapUpMsg.stopReason === "aborted" || options.signal?.aborted) {
@@ -291,7 +300,7 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
           timestamp: Date.now(),
         };
         workingMessages.push(skippedResult);
-        recorded.push({ role: "toolResult", payload: skippedResult });
+        record({ role: "toolResult", payload: skippedResult });
       }
 
       reachedMaxSteps = true;

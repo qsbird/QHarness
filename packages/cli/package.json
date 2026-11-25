@@ -1,0 +1,6 @@
+{
+  "name":"@qharness/cli","version":"0.1.0","private":true,"type":"module",
+  "bin":{"qh":"bin/qh.mjs"},
+  "scripts":{"build":"node --check bin/qh.mjs && node --check src/commands.mjs && node --check src/client.mjs && node --check src/management.mjs","typecheck":"npm run build"},
+  "dependencies":{"@qharness/server":"*"}
+}

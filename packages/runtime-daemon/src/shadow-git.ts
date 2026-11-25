@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { link, rename, rm, stat } from "node:fs/promises";
+import { link, rename, rm, lstat } from "node:fs/promises";
 import path from "node:path";
+import { mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
 import type { FileChangeStat, FileDiffEntry } from "@qharness/shared";
 import type { ZoneResolver } from "@qharness/zone-engine";
 
-const MAX_UNTRACKED_FILE_BYTES = 4 * 1024 * 1024;
 const ARGUMENT_BUDGET = process.platform === "win32" ? 24_000 : 128 * 1024;
 const EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -44,12 +44,13 @@ function literalPathspec(p: string): string {
 }
 
 export class ShadowGitEngine {
+  private static readonly initializers = new Map<string,Promise<void>>();
   private readonly worktreeRoot: string;
   private readonly shadowGitDir: string;
   private initialized = false;
   private mutexTail: Promise<void> = Promise.resolve();
 
-  constructor(worktreeRoot: string, shadowGitDir: string) {
+  constructor(worktreeRoot: string, shadowGitDir: string, private readonly indexFile = path.join(shadowGitDir,"index"), private readonly excludeDirectory?:string) {
     this.worktreeRoot = path.resolve(worktreeRoot);
     this.shadowGitDir = path.resolve(shadowGitDir);
   }
@@ -155,13 +156,25 @@ export class ShadowGitEngine {
 
   async ensureInitialized(): Promise<void> {
     if (this.initialized && existsSync(path.join(this.shadowGitDir, "HEAD"))) return;
+    const inProgress=ShadowGitEngine.initializers.get(this.shadowGitDir);
+    if(inProgress)await inProgress;
+    else {
+      const init=this.initializeRepository();
+      ShadowGitEngine.initializers.set(this.shadowGitDir,init);
+      try { await init; } finally { ShadowGitEngine.initializers.delete(this.shadowGitDir); }
+    }
+    this.initialized=true;
+  }
+
+  private async initializeRepository():Promise<void> {
     mkdirSync(this.shadowGitDir, { recursive: true });
     if (!existsSync(path.join(this.shadowGitDir, "HEAD"))) {
       await this.runGitChecked(["init"], { withWorktree: false });
     }
 
     const customCfgPath = path.join(this.shadowGitDir, "qharness.gitconfig");
-    writeFileSync(customCfgPath, SHADOW_GIT_CONFIG, "utf8");
+    if(!existsSync(customCfgPath)||readFileSync(customCfgPath,"utf8")!==SHADOW_GIT_CONFIG)
+      writeFileSync(customCfgPath, SHADOW_GIT_CONFIG, "utf8");
     const mainCfgPath = path.join(this.shadowGitDir, "config");
     const currentCfg = existsSync(mainCfgPath) ? readFileSync(mainCfgPath, "utf8") : "";
     if (!currentCfg.includes("qharness.gitconfig")) {
@@ -176,13 +189,12 @@ export class ShadowGitEngine {
       const alternatesPath = path.join(infoDir, "alternates");
       writeFileSync(alternatesPath, `${realObjects}\n`, "utf8");
     }
-    this.initialized = true;
   }
 
   private async withTempIndex<T>(fn: (tempIndexPath: string) => Promise<T>, commitIndex = false): Promise<T> {
-    const mainIndex = path.join(this.shadowGitDir, "index");
+    const mainIndex = this.indexFile;
     const tempIndex = path.join(
-      this.shadowGitDir,
+      path.dirname(mainIndex),
       `index.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     );
 
@@ -233,7 +245,12 @@ export class ShadowGitEngine {
           for (const p of splitNul(diffBuf)) changedTracked.push(p);
         }
 
-        const untrackedBuf = await this.runGitChecked(["ls-files", "--others", "-z"], { indexFile });
+        const excludes: string[] = [];
+        if (this.excludeDirectory) {
+          const rel = path.relative(this.worktreeRoot,this.excludeDirectory).replaceAll("\\","/");
+          if (rel && !rel.startsWith("../") && !path.isAbsolute(rel)) excludes.push("--exclude=/"+rel+"/");
+        }
+        const untrackedBuf = await this.runGitChecked(["ls-files", "--others", "-z", ...excludes], { indexFile });
         const untracked = splitNul(untrackedBuf);
 
         const toRemove: string[] = [];
@@ -263,8 +280,8 @@ export class ShadowGitEngine {
           if (!resolver.isSnapshotTracked(p, false)) continue;
           const abs = path.join(this.worktreeRoot, p);
           try {
-            const st = await stat(abs);
-            if (!st.isFile() || st.size > MAX_UNTRACKED_FILE_BYTES) continue;
+            const st = await lstat(abs);
+            if (!st.isFile()) continue;
             toAdd.push(p);
           } catch {
             continue;
@@ -301,6 +318,85 @@ export class ShadowGitEngine {
         return treeHash;
       }, true);
     });
+  }
+
+  /** Read snapshot objects without checking out the inspected revision. */
+  async blobAt(tree: string, relative: string): Promise<string | null> {
+    this.checkObjectId(tree);
+    await this.ensureInitialized();
+    const output = await this.runGitChecked(["--literal-pathspecs", "ls-tree", "-z", tree, "--", relative], {withWorktree:false});
+    const record = splitNul(output).find(entry => entry.slice(entry.indexOf("\t")+1) === relative);
+    if (!record) return null;
+    const match = /^100(?:644|755) blob ([0-9a-f]+)\t/.exec(record);
+    if (!match) throw new Error("Snapshot entry is not a regular file: " + relative);
+    return match[1]!;
+  }
+
+  private checkObjectId(hash: string): void {
+    if (!/^[a-f0-9]{40}$/.test(hash)) throw new Error("Invalid snapshot object ID");
+  }
+
+  async readObject(hash: string): Promise<Buffer> {
+    this.checkObjectId(hash);
+    await this.ensureInitialized();
+    return this.runGitChecked(["cat-file", "blob", hash], {withWorktree:false});
+  }
+
+  async storeBlob(bytes: Buffer): Promise<string> {
+    await this.ensureInitialized();
+    return (await this.runGitChecked(["hash-object", "-w", "--stdin"], {stdin:bytes, withWorktree:false})).toString().trim();
+  }
+
+  /** Derive and pin a tree without modifying the worktree or its active index. */
+  async withBlobs(tree: string, files: Record<string,string|null>): Promise<string> {
+    this.checkObjectId(tree);
+    if (!Object.keys(files).length) return tree;
+    return this.withLock(async () => {
+      await this.ensureInitialized();
+      return this.withTempIndex(async indexFile => {
+        await this.runGitChecked(["read-tree", tree], {indexFile});
+        const changes = Object.entries(files).map(([name,hash]) => {
+          if (hash) this.checkObjectId(hash);
+          if (!name || name.includes("\0")) throw new Error("Invalid snapshot filename");
+          return (hash ? "100644 " + hash : "0 " + "0".repeat(40)) + "\t" + name + "\0";
+        });
+        await this.runGitChecked(["update-index", "-z", "--index-info"], {indexFile,stdin:changes.join("")});
+        const result = (await this.runGitChecked(["write-tree"], {indexFile})).toString().trim();
+        await this.runGitChecked(["update-ref", "refs/qharness/trees/" + result,result],{withWorktree:false});
+        return result;
+      });
+    });
+  }
+
+  /** Three-way merge of source into target. Preserve target content on conflicting paths. */
+  async mergeTrees(base: string,target: string,source: string,tmpDir: string): Promise<{tree:string;conflicts:string[]}> {
+    for (const hash of [base,target,source]) this.checkObjectId(hash);
+    if (base === target) return {tree:source, conflicts:[]};
+    if (target === source || base === source) return {tree:target,conflicts:[]};
+    const changes = Object.create(null) as Record<string,string|null>;
+    const conflicts: string[] = [];
+    for (const change of await this.diffFiles(base,source)) {
+      const name = change.path;
+      const [before,ours,theirs] = await Promise.all([base,target,source].map(t=>this.blobAt(t,name)));
+      if (ours === theirs) continue;
+      if (ours === before) { changes[name]=theirs??null; continue; }
+      if (!before || !ours || !theirs) { conflicts.push(name); continue; }
+      const bytes = await Promise.all([ours,before,theirs].map(hash=>this.readObject(hash)));
+      if (bytes.some(b=>b.includes(0))) { conflicts.push(name); continue; }
+      const tmp = await mkdtemp(path.join(tmpDir,"merge-"));
+      const paths = ["ours","base","theirs"].map(n=>path.join(tmp,n));
+      try {
+        await Promise.all(paths.map((p,i)=>writeFile(p,bytes[i]!)));
+        const merged = await this.runGit(["merge-file","-p","--",...paths],{withWorktree:false});
+        if (merged.exitCode === 0) changes[name]=await this.storeBlob(merged.stdout);
+        else if (merged.exitCode>0 && merged.exitCode<128) conflicts.push(name);
+        else throw new Error("git merge-file failed: "+merged.stderr);
+      } finally {
+        await Promise.all(paths.map(p=>unlink(p).catch(err=>{if(err.code!=="ENOENT") throw err;})));
+        await rmdir(tmp);
+      }
+    }
+    return {tree:await this.withBlobs(target,changes),conflicts};
   }
 
   async diffFiles(fromTree: string, toTree: string): Promise<FileChangeStat[]> {
@@ -342,6 +438,13 @@ export class ShadowGitEngine {
       });
     }
     return out;
+  }
+
+  async hasTree(tree:string):Promise<boolean> {
+    if(!/^[a-f0-9]{40}$/.test(tree))return false;
+    await this.ensureInitialized();
+    const result=await this.runGit(["cat-file","-t",tree],{withWorktree:false});
+    return result.exitCode===0 && result.stdout.toString("utf8").trim()==="tree";
   }
 
   async diff(fromTree: string, toTree: string, paths?: string[]): Promise<FileDiffEntry[]> {
@@ -523,11 +626,11 @@ export class ShadowGitEngine {
     return createHash("sha1").update(header).update(content).digest("hex");
   }
 
-  async getRealGitHead(): Promise<string | null> {
-    if (!existsSync(path.join(this.worktreeRoot, ".git"))) return null;
+  async getRealGitHead(source=this.worktreeRoot): Promise<string | null> {
+    if (!existsSync(path.join(source, ".git"))) return null;
     return new Promise((resolve) => {
       const child = spawn("git", ["rev-parse", "HEAD"], {
-        cwd: this.worktreeRoot,
+        cwd: source,
         windowsHide: true,
         stdio: ["ignore", "pipe", "ignore"],
       });

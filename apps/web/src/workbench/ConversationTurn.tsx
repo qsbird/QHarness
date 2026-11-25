@@ -10,6 +10,8 @@ import {
   type Task,
 } from "./model";
 import { Diffs, DiscussCard, RichText } from "./TurnContent";
+import type { ReactNode } from "react";
+import { HistoricalAnchor } from "./LiveTurnPanel";
 
 export function Mark({ small = false }: { small?: boolean }) {
   return (
@@ -37,11 +39,14 @@ interface Props {
   turn: StudioTurn;
   anchor: Anchor | null;
   changesOnly: boolean;
+  livePanel?: ReactNode;
   onAnchor: (a: Anchor) => void;
   onInspect: (id: string) => void;
   onReview: () => void;
   onChoose: (c: Choice) => void;
+  onSkip: () => void;
   onPhase: (phase: "draft" | "stopped") => void;
+  onAdjust: () => void;
   onProposal: (action: "applied" | "discarded") => void;
 }
 export function ConversationTurn({
@@ -49,12 +54,15 @@ export function ConversationTurn({
   turn: n,
   anchor,
   changesOnly,
+  livePanel,
   onAnchor,
   onInspect,
   onReview,
   onChoose,
+  onSkip,
   onPhase,
   onProposal,
+  onAdjust,
 }: Props) {
   const patches = n.patches ?? [],
     editable =
@@ -70,6 +78,10 @@ export function ConversationTurn({
       nodeId={n.id}
       patches={patches}
       anchor={anchor}
+      discussions={task.turns
+        .filter((t) => t.anchor?.nodeId === n.id)
+        .map((t) => ({ id: t.id, anchor: t.anchor! }))}
+      onInspect={onInspect}
       onPick={onAnchor}
       onReview={patches.length ? onReview : undefined}
     />
@@ -97,10 +109,30 @@ export function ConversationTurn({
           <Mark small />
           <strong>QHarness</strong>
           <span className="speaker-model">
-            {n.discussion ? "模型 A + B" : (n.agentName?.replace(/^示例/, "") ?? "工程默认模型")}
+            {n.discussion || n.contextManifest.turn?.mode === "discuss"
+              ? "模型 A + B"
+              : (n.agentName?.replace(/^示例/, "") ?? "工程默认模型")}
           </span>
         </div>
-        {n.anchor && (
+        {n.contextManifest.turn?.anchor && (
+          <HistoricalAnchor
+            session={task.id}
+            head={task.head}
+            anchor={n.contextManifest.turn.anchor}
+            onUse={(text) => {
+              const a = n.contextManifest.turn!.anchor!;
+              onAnchor({
+                nodeId: a.originNodeId,
+                path: a.path,
+                side: a.side,
+                start: a.startLine,
+                end: a.endLine,
+                text,
+              });
+            }}
+          />
+        )}
+        {n.anchor && !n.contextManifest.turn?.anchor && (
           <button className="ref-link" onClick={() => onInspect(n.anchor!.nodeId)}>
             <Link2 size={13} />
             {anchorName(n.anchor)}
@@ -122,11 +154,44 @@ export function ConversationTurn({
           <DiscussCard
             discussion={n.discussion}
             onChoose={onChoose}
+            onSkip={onSkip}
             onStop={() => onPhase("stopped")}
             onRetry={() => onPhase("draft")}
             editable={editable}
           />
         )}
+        {livePanel}
+        {n.contextManifest.turn?.findings?.map((finding, i) => (
+          <div className="preset-detail" key={i}>
+            <p>{finding.reason}</p>
+            <HistoricalAnchor
+              session={task.id}
+              head={task.head}
+              anchor={finding.anchor}
+              onUse={(text) =>
+                onAnchor({
+                  nodeId: finding.anchor.originNodeId,
+                  path: finding.anchor.path,
+                  side: finding.anchor.side,
+                  start: finding.anchor.startLine,
+                  end: finding.anchor.endLine,
+                  text,
+                })
+              }
+            />
+          </div>
+        ))}
+        {n.contextManifest.turn?.resultRefs.map((ref) => (
+          <button
+            key={ref.originNodeId}
+            className="ref-link"
+            onClick={() => onInspect(ref.originNodeId)}
+          >
+            <Link2 size={12} />第 {numberOf(task.turns, ref.originNodeId)} 轮 ·{" "}
+            {ref.choice ? "沿用 " + ref.choice : "仅继承问题"}
+            <ArrowUpRight size={12} />
+          </button>
+        ))}
         {patches.length > 0 && diff}
         {n.proposal?.status === "pending" && (
           <div className="proposal">
@@ -140,6 +205,9 @@ export function ConversationTurn({
               <button className="outline" disabled={!editable} onClick={() => onProposal("discarded")}>
                 <Undo2 size={13} />
                 放弃
+              </button>
+              <button className="outline" disabled={!editable} onClick={onAdjust}>
+                要求调整
               </button>
               <button className="primary" disabled={!editable} onClick={() => onProposal("applied")}>
                 <Check size={14} />

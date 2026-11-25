@@ -28,6 +28,8 @@ export interface ProjectRecord {
 }
 
 export interface SessionRecord {
+  revision?: number;
+  workflow?: import("./workflow.js").TaskWorkflow;
   id: string;
   projectId: string;
   title: string;
@@ -42,6 +44,13 @@ export interface CreateProjectInput {
 }
 
 export interface RunTurnInput {
+  revisesProposalId?: string;
+  mode?: import("./workbench-turns.js").WorkbenchTurnMode;
+  anchor?: import("./workbench-turns.js").TurnAnchor;
+  reviewNodeId?: string;
+  discussion?: { agentAId: string; agentBId: string };
+  expectedChoiceRevisions?: Record<string,number>;
+  choiceOverrides?: Record<string, import("./workbench-turns.js").DiscussionChoice>;
   parentId: string | null;
   prompt: string;
   contextManifest?: ContextManifest;
@@ -71,6 +80,8 @@ export interface PromoteCommitInput {
 }
 
 export type WsServerEvent =
+  | {type:"workspace_updated";sessionId:string;reason:string}
+  | { type: "discussion_updated"; sessionId: string; nodeId: string; phase: import("./workbench-turns.js").DiscussionPhase }
   | { type: "turn_started"; sessionId: string; node: TurnNode }
   | { type: "step_started"; sessionId: string; nodeId: string; step: number; maxSteps: number }
   | { type: "thinking_delta"; sessionId: string; nodeId: string; delta: string }

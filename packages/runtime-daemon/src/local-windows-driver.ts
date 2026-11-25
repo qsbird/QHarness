@@ -73,9 +73,13 @@ export function computeProjectHash(rootPath: string): string {
 
 export interface LocalWindowsRuntimeOptions {
   dataDir?: string;
+  sharedShadowGitDir?: string;
+  workspaceDir?: string;
+  sourceRoot?:string;
 }
 
 export class LocalWindowsRuntime implements RuntimeDriver {
+  readonly sourceRoot:string;
   readonly driverType = "local-windows" as const;
   readonly rootPath: string;
   readonly realRootPath: string;
@@ -94,9 +98,10 @@ export class LocalWindowsRuntime implements RuntimeDriver {
       throw new Error(`Project root path does not exist: ${this.rootPath}`);
     }
     this.realRootPath = realpathSync(this.rootPath);
+    this.sourceRoot=options?.sourceRoot??this.realRootPath;
     const dataDir = options?.dataDir ? path.resolve(options.dataDir) : getDefaultQHarnessDataDir();
     const projectHash = computeProjectHash(this.realRootPath);
-    this.projectDataDir = path.join(dataDir, "projects", projectHash);
+    this.projectDataDir = options?.workspaceDir ?? path.join(dataDir, "projects", projectHash);
     this.scratchDir = path.join(this.projectDataDir, "scratch");
     this.scratchTmpDir = path.join(this.scratchDir, "tmp");
     this.scratchBuildDir = path.join(this.scratchDir, "build");
@@ -114,7 +119,8 @@ export class LocalWindowsRuntime implements RuntimeDriver {
       mkdirSync(dir, { recursive: true });
     }
 
-    this.shadowGit = new ShadowGitEngine(this.realRootPath, path.join(this.projectDataDir, "shadow.git"));
+    this.shadowGit = new ShadowGitEngine(this.realRootPath, options?.sharedShadowGitDir ?? path.join(this.projectDataDir, "shadow.git"),
+      options?.workspaceDir ? path.join(options.workspaceDir, "index") : undefined, dataDir);
     this.msvcLoader = new MsvcEnvLoader();
   }
 
@@ -659,13 +665,14 @@ export class LocalWindowsRuntime implements RuntimeDriver {
   }
 
   async getRealGitHead(): Promise<string | null> {
-    return this.shadowGit.getRealGitHead();
+    return this.shadowGit.getRealGitHead(this.sourceRoot);
   }
 
   async promoteToRealGit(
     commitMessage: string,
     policy: ZonePolicy,
     branchOverrides?: ZoneRule[],
+    onlyPaths?: string[],
   ): Promise<{ commitHash: string; committedPaths: string[] }> {
     if (!existsSync(path.join(this.realRootPath, ".git"))) {
       throw new Error("Target project is not a Git repository; cannot promote commit.");
@@ -684,7 +691,7 @@ export class LocalWindowsRuntime implements RuntimeDriver {
         // Skip extra NUL path for rename source
         i += 1;
       }
-      if (rel && resolver.isCommitEligible(rel, false)) {
+      if (rel && (!onlyPaths || onlyPaths.includes(rel)) && resolver.isCommitEligible(rel, false)) {
         candidatePaths.push(rel);
       }
     }
@@ -694,12 +701,20 @@ export class LocalWindowsRuntime implements RuntimeDriver {
     }
 
     await this.execRealGit(["add", "--pathspec-from-file=-", "--pathspec-file-nul"], {
-      stdin: candidatePaths.join("\0") + "\0",
+      stdin: candidatePaths.map(p=>":(literal)"+p).join("\0") + "\0",
     });
 
-    await this.execRealGit(["commit", "-m", commitMessage]);
+    await this.execRealGit(["commit", "--only", "-m", commitMessage, "--pathspec-from-file=-", "--pathspec-file-nul"],{
+      stdin:candidatePaths.map(p=>":(literal)"+p).join("\0")+"\0",
+    });
     const head = (await this.execRealGit(["rev-parse", "HEAD"])).toString("utf8").trim();
     return { commitHash: head, committedPaths: candidatePaths };
+  }
+
+  async assertRealIndexUntouched(paths: string[]) {
+    const staged = await this.execRealGit(["diff","--cached","--name-only","--no-renames","-z"]);
+    const blocked=staged.toString("utf8").split("\0").filter(p=>paths.includes(p));
+    if(blocked.length)throw new Error("候选文件已有暂存修改："+blocked.join(", "));
   }
 
   private execRealGit(args: string[], options?: { stdin?: string }): Promise<Buffer> {

@@ -24,7 +24,7 @@ import type {
   ZonePolicy,
 } from "@qharness/shared";
 
-async function req<T>(url: string, init?: RequestInit): Promise<T> {
+export async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -34,7 +34,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   });
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status:res.status });
   }
   return data;
 }
@@ -110,14 +110,14 @@ export const api = {
 
   listSessions: (projectId: string) =>
     req<{ sessions: SessionRecord[] }>(`/api/projects/${encodeURIComponent(projectId)}/sessions`),
-  createSession: (projectId: string, title?: string) =>
+  createSession: (projectId: string, title?: string, presetId?:string, presetVersion?:number) =>
     req<{ session: SessionRecord; nodes: TurnNode[] }>(
       `/api/projects/${encodeURIComponent(projectId)}/sessions`,
-      { method: "POST", body: JSON.stringify({ title }) },
+        { method: "POST", body: JSON.stringify({ title,presetId,presetVersion,requestId:crypto.randomUUID() }) },
     ),
 
   getSessionTree: (sessionId: string) =>
-    req<{ project: ProjectRecord; session: SessionRecord; nodes: TurnNode[] }>(
+    req<{ project: ProjectRecord; session: SessionRecord; nodes: TurnNode[];eventSeq:number;streams?:Record<string,string> }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/tree`,
     ),
   previewContext: (
@@ -132,13 +132,7 @@ export const api = {
     }),
   startTurn: (
     sessionId: string,
-    body: {
-      parentId: string | null;
-      prompt: string;
-      contextManifest?: ContextManifest;
-      branchName?: string;
-      agentId?: string;
-    },
+    body: import("@qharness/shared").RunTurnInput & {requestId?:string;expectedSessionRevision?:number},
   ) =>
     req<{ node: TurnNode }>(`/api/sessions/${encodeURIComponent(sessionId)}/turns`, {
       method: "POST",

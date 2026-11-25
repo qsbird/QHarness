@@ -21,9 +21,12 @@ import type {
   ZonePolicy,
 } from "@qharness/shared";
 import { SessionTreeService, type SessionTreeServiceOptions } from "./session-tree-service.js";
+import { WorkbenchStore } from "./workbench-store.js";
+import { workbenchRoute } from "./workbench-routes.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_WEB_DIST = path.resolve(__dirname, "../../../apps/web/dist");
+const packagedWeb=path.resolve(__dirname,"../web");
+const DEFAULT_WEB_DIST = existsSync(path.join(packagedWeb,"index.html")) ? packagedWeb : path.resolve(__dirname, "../../../apps/web/dist");
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -93,19 +96,22 @@ export function createQHarnessServer(
   options?: SessionTreeServiceOptions & { webDistDir?: string },
 ): QHarnessServerHandle {
   const clients = new Set<WebSocket>();
+  const subscriptions = new WeakMap<WebSocket,string>();
+  let workbench: WorkbenchStore;
   const service = new SessionTreeService({
     ...options,
     onEvent: (event: WsServerEvent) => {
       options?.onEvent?.(event);
-      const payload = JSON.stringify(event);
+      const payload = JSON.stringify({...event,eventSeq:workbench?.cursor(event.sessionId)});
       for (const ws of clients) {
-        if (ws.readyState === ws.OPEN) {
+        if (ws.readyState === ws.OPEN && (!subscriptions.has(ws) || subscriptions.get(ws) === event.sessionId)) {
           ws.send(payload);
         }
       }
     },
   });
 
+  workbench=service.workbench;
   const webDistDir = options?.webDistDir ?? DEFAULT_WEB_DIST;
 
   const server = http.createServer(async (req, res) => {
@@ -124,6 +130,10 @@ export function createQHarnessServer(
     const method = req.method ?? "GET";
 
     try {
+      const handled=await workbenchRoute(service,workbench,req,urlObj,()=>readJsonBody(req));
+      if(handled){
+        return sendJson(res,handled.status,handled.body);
+      }
       if (method === "GET" && pathname === "/api/health") {
         return sendJson(res, 200, { ok: true, node: process.version });
       }
@@ -263,7 +273,7 @@ export function createQHarnessServer(
       if ((match = /^\/api\/projects\/([^/]+)\/file$/.exec(pathname)) && method === "GET") {
         const projectId = decodeURIComponent(match[1]!);
         const relPath = urlObj.searchParams.get("path") ?? "";
-        const file = await service.readProjectFile(projectId, relPath);
+        const file = await service.readProjectFile(projectId, relPath, urlObj.searchParams.get("sessionId") ?? undefined);
         return sendJson(res, 200, file);
       }
 
@@ -271,9 +281,9 @@ export function createQHarnessServer(
         const projectId = decodeURIComponent(match[1]!);
         const name = urlObj.searchParams.get("name");
         if (name) {
-          return sendJson(res, 200, await service.readArtifact(projectId, name));
+          return sendJson(res, 200, await service.readArtifact(projectId, name, urlObj.searchParams.get("sessionId") ?? undefined));
         }
-        return sendJson(res, 200, { artifacts: await service.listArtifacts(projectId) });
+        return sendJson(res, 200, { artifacts: await service.listArtifacts(projectId,urlObj.searchParams.get("sessionId") ?? undefined) });
       }
 
       if ((match = /^\/api\/projects\/([^/]+)\/artifacts\/promote$/.exec(pathname)) && method === "POST") {
@@ -283,6 +293,7 @@ export function createQHarnessServer(
           projectId,
           body.artifactName,
           body.targetRelPath,
+          urlObj.searchParams.get("sessionId") ?? undefined,
         );
         return sendJson(res, 200, result);
       }
@@ -434,15 +445,26 @@ export function createQHarnessServer(
 
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err) {
-      sendJson(res, 400, {
+      const status=Number((err as {statusCode?:number})?.statusCode) || 400;
+      sendJson(res, status, {
         error: err instanceof Error ? err.message : String(err),
       });
     }
   });
 
   const wss = new WebSocketServer({ server, path: "/ws" });
-  wss.on("connection", (ws) => {
+  wss.on("connection", (ws,request) => {
     clients.add(ws);
+    const query=new URL(request.url??"/ws","http://localhost").searchParams;
+    const sessionId=query.get("sessionId");
+    if(sessionId){
+      subscriptions.set(ws,sessionId);
+      let cursor=Number(query.get("after")??workbench.cursor(sessionId));
+      if(!Number.isSafeInteger(cursor)||cursor<0){ws.close(1008,"Invalid cursor");return;}
+      for(let page=workbench.events(sessionId,cursor);page.length;page=workbench.events(sessionId,cursor)){
+        for(const event of page){ws.send(JSON.stringify(event));cursor=event.eventSeq;}
+      }
+    }
     ws.on("close", () => clients.delete(ws));
   });
 
@@ -450,19 +472,22 @@ export function createQHarnessServer(
     server,
     wss,
     service,
-    listen: (port = 3840, host = "127.0.0.1") =>
-      new Promise((resolve, reject) => {
+    listen: async (port = 3840, host = "127.0.0.1") => {
+      await service.operations.recover();
+      return new Promise<{port:number;host:string;url:string}>((resolve, reject) => {
         server.once("error", reject);
         server.listen(port, host, () => {
           const addr = server.address();
           const actualPort = typeof addr === "object" && addr ? addr.port : port;
           resolve({ port: actualPort, host, url: `http://${host}:${actualPort}` });
         });
-      }),
+      });
+    },
     close: async () => {
       for (const ws of clients) ws.close();
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await service.stopActiveTurns();
       service.close();
     },
   };

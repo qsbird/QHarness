@@ -29,6 +29,9 @@ export interface ContextAssemblerInput {
   tools: Tool[];
   ancestorNodes: TurnNode[];
   messagesByNodeId: Map<string, TurnMessageRecord[]>;
+  /** Read-only discussion raw answers remain outside ordinary history. */
+  selectedConclusions?: Map<string,string>;
+  requireMaterials?: boolean;
   manifest: ContextManifest;
   currentPrompt: string;
   driver: RuntimeDriver;
@@ -125,6 +128,13 @@ export class ContextAssembler {
     for (const node of input.ancestorNodes) {
       const mode = selectionMap.get(node.id) ?? "omit";
       if (mode === "omit") continue;
+      if (node.contextManifest.turn?.mode === "discuss") {
+        const selected = input.selectedConclusions?.get(node.id);
+        const text = "[讨论问题] " + node.userPrompt + (selected ? "\n[已采纳的最终答复]\n" + selected : "");
+        messages.push({ role:"user",content:text,timestamp:node.createdAt });
+        blocks.push({zone:"zone1_ancestor",label:"双模型讨论",nodeId:node.id,mode,estimatedTokens:estimateTokens(text)});
+        continue;
+      }
 
       if (mode === "full") {
         const records = input.messagesByNodeId.get(node.id) ?? [];
@@ -271,7 +281,8 @@ export class ContextAssembler {
       try {
         const art = await input.driver.readScratchArtifact(artifactName);
         zone2Sections.push(`#### Scratch Artifact: ${art.name}\n${art.content}`);
-      } catch {
+      } catch (err) {
+        if(input.requireMaterials)throw new Error("无法冻结固定产物 "+artifactName+"："+String(err));
         zone2Sections.push(`#### Scratch Artifact: ${artifactName}\n[missing]`);
       }
     }
@@ -281,11 +292,14 @@ export class ContextAssembler {
           fileRef.path,
           input.policy,
           input.branchOverrides,
+          input.requireMaterials?{endLine:Number.MAX_SAFE_INTEGER}:undefined,
         );
+        if(input.requireMaterials && fileRef.blobHash && fileRef.blobHash!==fileRes.blobHash)throw new Error("文件版本已改变："+fileRef.path);
         zone2Sections.push(
           `#### Live File: ${fileRes.path} (blob=${fileRes.blobHash.slice(0, 8)})\n${fileRes.content}`,
         );
       } catch (err) {
+        if(input.requireMaterials)throw new Error("无法冻结文件 "+fileRef.path+"："+String(err));
         zone2Sections.push(
           `#### Live File: ${fileRef.path}\n[unavailable: ${(err as Error).message}]`,
         );

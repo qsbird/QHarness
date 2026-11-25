@@ -1,0 +1,59 @@
+.live-operation {
+  grid-template-columns: minmax(0, 1fr);
+}
+.live-operation .merge-route {
+  overflow-wrap: anywhere;
+}
+.op-conflict {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.op-conflict strong,
+.live-operation summary {
+  font-size: 12px;
+}
+.live-operation summary {
+  cursor: pointer;
+}
+.live-operation pre {
+  max-height: 220px;
+  overflow: auto;
+  background: var(--sub);
+  padding: 8px;
+  font: 12px/1.5 var(--mono);
+}
+.op-approval {
+  border: 1px solid var(--line, #d7d6d2);
+  border-radius: 12px;
+  background: var(--card, #fff);
+  padding: 12px 16px;
+  margin: 0 0 8px;
+}
+.op-approval strong,
+.op-approval > div,
+.op-setting {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.op-approval > div {
+  justify-content: flex-end;
+}
+.op-approval p,
+.op-approval pre {
+  margin: 6px 0;
+}
+.op-setting {
+  justify-content: space-between;
+  margin: 8px 0;
+  font-size: 13px;
+}
+.op-setting select {
+  font: inherit;
+  border: 1px solid var(--line, #d7d6d2);
+  border-radius: 6px;
+  padding: 4px;
+}

@@ -18,6 +18,8 @@ import {
 import { anchorName, numberOf, type Anchor, type Task } from "./model";
 
 export interface Draft {
+  adjusting?:boolean;
+  revisesProposalId?:string;
   text: string;
   dual: boolean;
   mode: "chat" | "edit";
@@ -25,6 +27,10 @@ export interface Draft {
   anchor: Anchor | null;
   branch?: string;
   agentId?: string;
+  agentAId?: string;
+  agentBId?: string;
+  skipChoice?: boolean;
+  overrideChoice?: import("@qharness/shared").DiscussionChoice;
 }
 export function freshDraft(): Draft {
   return { text: "", dual: false, mode: "chat", model: "A", anchor: null };
@@ -40,7 +46,15 @@ interface Props {
   send: () => void;
   onReturn: () => void;
   onCheckout: () => void;
-  live?: { agents: { id: string; name: string }[]; running: boolean; stop: () => void };
+  live?: { agents: { id: string; name: string;provider:string;modelId:string }[]; running: boolean; stop: () => void };
+}
+export function modelPair(draft:Draft,agents:NonNullable<Props["live"]>["agents"]) {
+  const available=agents.filter(a=>a.provider!=="agy-acp");
+  const a=available.find(a=>a.id===draft.agentAId)??available[0];
+  const b=available.find(b=>b.id===draft.agentBId && b.id!==a?.id)
+    ??available.find(b=>b.id!==a?.id && (b.provider!==a?.provider || b.modelId!==a?.modelId))
+    ??available.find(b=>b.id!==a?.id);
+  return {agentAId:a?.id??"",agentBId:b?.id??"",available};
 }
 export function Composer({
   draft,
@@ -78,6 +92,7 @@ export function Composer({
       </section>
     );
   const slash = draft.text.trim() === "/";
+  const pair = modelPair(draft,live?.agents??[]);
   const enableDual = () => {
     update({ dual: !draft.dual, mode: "chat" });
     field.current?.focus();
@@ -102,7 +117,7 @@ export function Composer({
               <MessageSquare size={12} />
               追问
             </button>
-            {!live && (
+            {(
               <button
                 className={draft.mode === "edit" ? "active" : ""}
                 aria-pressed={draft.mode === "edit"}
@@ -125,7 +140,7 @@ export function Composer({
             </span>
           </div>
         )}
-        {slash && !live && (
+        {slash && (
           <button
             className="slash-option"
             onClick={() => {
@@ -137,6 +152,13 @@ export function Composer({
             <strong>/discuss</strong> 开启本轮双模型讨论
           </button>
         )}
+        {draft.dual && live && <div className="anchor-controls">
+          {(["A","B"] as const).map(slot=><label key={slot}>{slot} <select aria-label={"讨论模型 "+slot}
+            value={slot==="A"?pair.agentAId:pair.agentBId} onChange={e=>update(slot==="A"?{agentAId:e.target.value}:{agentBId:e.target.value})}>
+            {pair.available.filter(a=>slot==="A"||a.id!==pair.agentAId).map(a=><option key={a.id} value={a.id}>{a.name} · {a.modelId}</option>)}
+          </select></label>)}
+          {!pair.agentBId && <span>请在「工程与模型」配置两个支持无工具调用的连接。</span>}
+        </div>}
         <textarea
           ref={field}
           aria-label="对话输入框"
@@ -180,7 +202,7 @@ export function Composer({
             <GitBranch size={14} />
             {draft.branch || current?.branchName || "main"}
           </span>
-          {live ? (
+          {live && !draft.dual ? (
             <label className="model-picker">
               <Cpu size={14} />
               <span>{live.agents.find((a) => a.id === draft.agentId)?.name ?? "工程默认模型"}</span>
@@ -216,7 +238,7 @@ export function Composer({
             )
           )}
           <span className="toolbar-space" />
-          {!live && (
+          {(
             <button
               className="dual-switch"
               role="switch"

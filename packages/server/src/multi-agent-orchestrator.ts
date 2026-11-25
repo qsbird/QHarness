@@ -1,4 +1,5 @@
 import type { AssistantMessage, Context } from "@earendil-works/pi-ai";
+import path from "node:path";
 import {
   type AgentModelRuntime,
   ContextAssembler,
@@ -23,6 +24,7 @@ import type {
   AgentProfile,
   AgentRole,
   CandidateTally,
+  CandidateCheck,
   CollectiveDecisionRecord,
   ConsensusQuorumMode,
   ConsensusSpec,
@@ -32,7 +34,6 @@ import type {
   MultiAgentStage,
   ProjectRecord,
   RequirementProposal,
-  ResolveDecisionInput,
   ReviewVerdict,
   RunMultiAgentInput,
   SessionRecord,
@@ -44,9 +45,63 @@ import type {
 } from "@qharness/shared";
 import { type QHarnessDb, uuidv7 } from "./db.js";
 
+export async function runCandidateChecks(
+  runner: LocalWindowsRuntime,
+  treeHash: string,
+  plan: NonNullable<RunMultiAgentInput["checks"]>,
+  policy: ZonePolicy,
+  overrides?: ZoneRule[],
+  signal?: AbortSignal,
+  onCheck?: (checks: CandidateCheck[]) => void,
+) {
+  const checks: CandidateCheck[] = [];
+  for (const check of plan) {
+    if (signal?.aborted) break;
+    const startedAt = Date.now();
+    const output = await runner.execShell(
+      { command: check.command, useMsvcEnv: true, signal },
+      policy,
+      overrides,
+    );
+    const validationError = output.aborted
+      ? "验证已中断"
+      : output.timedOut
+        ? "验证超时"
+        : output.audit.preTreeHash !== treeHash ||
+            output.audit.postTreeHash !== treeHash ||
+            output.audit.readonlyViolations.length
+          ? "验证命令改写了受跟踪的源码，结果无法证明本次候选版本。"
+          : undefined;
+    checks.push({
+      ...check,
+      treeHash,
+      exitCode: output.exitCode,
+      validationError,
+      stdout: output.stdout,
+      stderr: output.stderr,
+      cwd: runner.rootPath,
+      buildDir: runner.scratchBuildDir,
+      tmpDir: runner.scratchTmpDir,
+      startedAt,
+      completedAt: Date.now(),
+      logPath: output.spillLogPath ? path.join(runner.scratchLogsDir, output.spillLogPath) : undefined,
+    });
+    onCheck?.(checks);
+    if (output.exitCode !== 0 || validationError) break;
+  }
+  return checks;
+}
+
 export interface MultiAgentOrchestratorDeps {
   db: QHarnessDb;
-  getRuntime: (project: ProjectRecord) => LocalWindowsRuntime;
+  management: import("./management.js").ManagementControls;
+  getTaskRuntime: (sessionId: string) => Promise<LocalWindowsRuntime>;
+  createIsolatedRuntime: (
+    sessionId: string,
+    key: string,
+    tree: string,
+    overrides?: ZoneRule[],
+  ) => Promise<LocalWindowsRuntime>;
   getSessionOrThrow: (sessionId: string) => { session: SessionRecord; project: ProjectRecord };
   getProjectOrThrow: (projectId: string) => ProjectRecord;
   assembler: ContextAssembler;
@@ -71,6 +126,12 @@ export interface MultiAgentOrchestratorDeps {
     extraOverrides?: ZoneRule[],
   ) => ZoneRule[] | undefined;
   buildDefaultManifest: (sessionId: string, parentId: string | null) => ContextManifest;
+}
+
+interface RevisionRequest {
+  record: CollectiveDecisionRecord;
+  candidate: DevCandidateSummary;
+  baseline: string;
 }
 
 interface ActiveCandidateState {
@@ -105,9 +166,7 @@ function resolveRoleAgents(
 ): AgentProfile[] {
   if (requestedIds && requestedIds.length > 0) {
     const byId = new Map(enabledAgents.map((a) => [a.id, a]));
-    return requestedIds
-      .map((id) => byId.get(id))
-      .filter((a): a is AgentProfile => Boolean(a));
+    return requestedIds.map((id) => byId.get(id)).filter((a): a is AgentProfile => Boolean(a));
   }
   return enabledAgents.filter((a) => a.roles.includes(role));
 }
@@ -118,13 +177,75 @@ export class MultiAgentOrchestrator {
     { abortController: AbortController; promise: Promise<TurnNode> }
   >();
 
-  constructor(private readonly deps: MultiAgentOrchestratorDeps) {}
+  constructor(private readonly deps: MultiAgentOrchestratorDeps) {
+    deps.db.db.exec(
+      "CREATE TABLE IF NOT EXISTS candidate_runs(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,state TEXT NOT NULL,phase TEXT NOT NULL,message TEXT NOT NULL,node_id TEXT,owner_pid INTEGER NOT NULL)",
+    );
+    for (const row of deps.db.db
+      .prepare("SELECT id,owner_pid FROM candidate_runs WHERE state='running'")
+      .all()) {
+      try {
+        process.kill(Number(row.owner_pid), 0);
+      } catch {
+        const message = "服务中断，已有轮次和检查仍可查看。";
+        deps.db.db
+          .prepare("UPDATE candidate_runs SET state='interrupted',message=? WHERE id=?")
+          .run(message, String(row.id));
+        deps.db.db
+          .prepare(
+            "UPDATE turn_nodes SET status='failed',completed_at=?,error_message=? WHERE status='running' AND json_extract(multi_agent_json,'$.runId')=?",
+          )
+          .run(Date.now(), message, String(row.id));
+      }
+    }
+  }
+
+  listRuns(sessionId: string) {
+    return this.deps.db.db
+      .prepare(
+        "SELECT id AS runId,state,phase,message,node_id AS nodeId FROM candidate_runs WHERE session_id=? ORDER BY rowid DESC",
+      )
+      .all(sessionId);
+  }
 
   async startRun(
     sessionId: string,
     input: RunMultiAgentInput,
   ): Promise<{ runId: string; completion: Promise<TurnNode> }> {
     const { session, project } = this.deps.getSessionOrThrow(sessionId);
+    const priorId = input.parentId ?? session.activeNodeId;
+    const previousSpec = priorId ? this.deps.db.getTurnNode(priorId) : null;
+    if (
+      input.clarification?.trim() &&
+      previousSpec?.sessionId === sessionId &&
+      previousSpec.kind === "consensus_spec" &&
+      previousSpec.multiAgent?.continuation
+    ) {
+      input = { ...input, ...previousSpec.multiAgent.continuation };
+    }
+    let revision: RevisionRequest | undefined;
+    if (input.reviseCandidate) {
+      const previous = this.deps.db.getTurnNode(input.reviseCandidate.decisionNodeId);
+      const record = previous?.multiAgent;
+      const candidate = record?.candidates?.find(
+        (c) => c.nodeId === input.reviseCandidate!.candidateId,
+      );
+      if (!previous?.codeState || previous.sessionId !== sessionId || !candidate || !record)
+        throw new Error("候选修订来源无效。");
+      revision = { record, candidate, baseline: previous.codeState.preTreeHash };
+      const reviewers = [
+        ...new Set(record.tallies?.flatMap((t) => t.verdicts.map((v) => v.agentId)) ?? []),
+      ];
+      input = {
+        ...input,
+        developerAgentIds: [candidate.agentId],
+        reviewerAgentIds: reviewers,
+        checks: record.checkPlan,
+        quorumMode: record.quorumMode,
+        maxFixLoops: 0,
+        stages: reviewers.length ? ["development", "review"] : ["development"],
+      };
+    }
     const stages: MultiAgentStage[] =
       input.stages && input.stages.length > 0
         ? input.stages
@@ -154,15 +275,13 @@ export class MultiAgentOrchestrator {
     }
 
     const arbiter =
-      (input.arbiterAgentId
-        ? enabledAgents.find((a) => a.id === input.arbiterAgentId)
-        : undefined) ??
+      (input.arbiterAgentId ? enabledAgents.find((a) => a.id === input.arbiterAgentId) : undefined) ??
       enabledAgents.find((a) => a.roles.includes("arbiter")) ??
       analysts[0] ??
       reviewers[0] ??
       developers[0];
 
-    const runtime = this.deps.getRuntime(project);
+    const runtime = await this.deps.getTaskRuntime(sessionId);
     const requestedParentId = input.parentId ?? session.activeNodeId;
     if (requestedParentId) {
       const parentNode = this.deps.db.getTurnNode(requestedParentId);
@@ -170,7 +289,7 @@ export class MultiAgentOrchestrator {
         throw new Error(`Parent node not found: ${requestedParentId}`);
       }
       if (session.activeNodeId !== requestedParentId) {
-        await this.deps.checkoutNode(sessionId, requestedParentId);
+        throw Object.assign(new Error("工作位置已变化，请先显式切换。"), { statusCode: 409 });
       } else {
         await this.deps.protectUnsavedHumanEdits(project, session);
       }
@@ -179,21 +298,25 @@ export class MultiAgentOrchestrator {
     const refreshedSession = this.deps.db.getSession(sessionId)!;
     const baseParentId = refreshedSession.activeNodeId ?? requestedParentId;
     const baseBranch = input.branchName?.trim() || refreshedSession.activeBranchName || "main";
-    const manifest =
-      input.contextManifest ?? this.deps.buildDefaultManifest(sessionId, baseParentId);
+    const manifest = input.contextManifest ?? this.deps.buildDefaultManifest(sessionId, baseParentId);
     const branchOverrides = this.deps.resolveEffectiveBranchOverrides(
       sessionId,
       baseParentId,
       input.zoneOverride,
     );
 
-    const baseTreeHash = await runtime.snapshotCapture(project.zonePolicy, branchOverrides);
+    const baseTreeHash =
+      revision?.baseline ?? (await runtime.snapshotCapture(project.zonePolicy, branchOverrides));
     const realHeadCommit = await runtime.getRealGitHead();
 
     const runId = uuidv7();
     const abortController = new AbortController();
+    this.deps.db.db
+      .prepare("INSERT INTO candidate_runs VALUES(?,?, 'running','requirements','准备中',NULL,?)")
+      .run(runId, sessionId, process.pid);
 
     const completion = this.executeRunAsync({
+      revision,
       runId,
       project,
       sessionId,
@@ -212,7 +335,29 @@ export class MultiAgentOrchestrator {
       reviewers,
       arbiter,
       abortController,
-    });
+    }).then(
+      (node) => {
+        this.deps.db.db
+          .prepare("UPDATE candidate_runs SET state=?,node_id=? WHERE id=?")
+          .run(abortController.signal.aborted ? "aborted" : "completed", node.id, runId);
+        return node;
+      },
+      (error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        this.deps.db.db
+          .prepare("UPDATE candidate_runs SET state=?,message=? WHERE id=?")
+          .run(abortController.signal.aborted ? "aborted" : "failed", message, runId);
+        this.deps.emit({
+          type: "multi_agent_progress",
+          sessionId,
+          runId,
+          stage: "decision",
+          phaseStatus: "run_completed",
+          message,
+        });
+        throw error;
+      },
+    );
 
     this.activeRuns.set(runId, { abortController, promise: completion });
     return { runId, completion };
@@ -225,13 +370,28 @@ export class MultiAgentOrchestrator {
     return true;
   }
 
+  async stopActiveRuns() {
+    const runs = [...this.activeRuns.values()];
+    for (const run of runs) run.abortController.abort();
+    await Promise.allSettled(runs.map((run) => run.promise));
+  }
+
   async waitForRun(runId: string): Promise<TurnNode | null> {
     const active = this.activeRuns.get(runId);
-    return active ? active.promise : null;
+    if (active) return active.promise;
+    const job=this.deps.db.db.prepare("SELECT state,node_id FROM candidate_runs WHERE id=?").get(runId);
+    if(job)return job.state==="completed"&&job.node_id?this.deps.db.getTurnNode(String(job.node_id)):null;
+    const found = this.deps.db.db
+      .prepare(
+        "SELECT id FROM turn_nodes WHERE json_extract(multi_agent_json,'$.runId')=? ORDER BY created_at DESC,id DESC LIMIT 1",
+      )
+      .get(runId);
+    return found ? this.deps.db.getTurnNode(String(found.id)) : null;
   }
 
   private async runDevNode(params: {
     runId: string;
+    quorumMode: ConsensusQuorumMode;
     project: ProjectRecord;
     sessionId: string;
     parentId: string | null;
@@ -246,6 +406,8 @@ export class MultiAgentOrchestrator {
     settings: DeepSeekSettings;
     fixRound: number;
     abortController: AbortController;
+    checks: NonNullable<RunMultiAgentInput["checks"]>;
+    baseTreeHash: string;
   }): Promise<ActiveCandidateState> {
     const {
       runId,
@@ -265,7 +427,18 @@ export class MultiAgentOrchestrator {
       abortController,
     } = params;
 
-    const runtime = this.deps.getRuntime(project);
+    const nodeId = uuidv7();
+    const runtime = await this.deps.createIsolatedRuntime(
+      sessionId,
+      nodeId,
+      preTreeHash,
+      branchOverrides,
+    );
+    const taskRuntime = await this.deps.getTaskRuntime(sessionId);
+    for (const name of manifest.pinnedArtifacts) {
+      const artifact = await taskRuntime.readScratchArtifact(name);
+      await runtime.writeScratchArtifact(name, artifact.content);
+    }
     const ancestors = this.deps.getAncestorChain(sessionId, parentId);
     const messagesByNodeId = this.deps.db.getMessagesForNodes(ancestors.map((a) => a.id));
     const tools = createRuntimeTools(runtime, () => ({
@@ -291,13 +464,19 @@ export class MultiAgentOrchestrator {
       context.systemPrompt = `${context.systemPrompt ?? ""}\n\n[Agent 角色职责]: ${devProfile.systemPromptSuffix}`;
     }
 
-    const nodeId = uuidv7();
     const candNode: TurnNode = {
       id: nodeId,
       sessionId,
       parentId,
       branchName,
       kind: "agent_candidate",
+      multiAgent: {
+        runId,
+        stage: "development",
+        quorumMode: params.quorumMode,
+        outcome: "needs_human",
+        rationale: "候选实现，等待人工比较。",
+      },
       status: "running",
       agentName: devProfile.name,
       userPrompt: promptTitle,
@@ -315,12 +494,10 @@ export class MultiAgentOrchestrator {
     };
 
     this.deps.db.insertTurnNode(candNode);
-    this.deps.db.updateSessionActive(sessionId, candNode.id, branchName);
-    this.deps.emit({ type: "turn_started", sessionId, node: candNode });
     this.deps.emit({
       type: "tree_updated",
       sessionId,
-      activeNodeId: candNode.id,
+      activeNodeId: this.deps.db.getSession(sessionId)!.activeNodeId,
       nodes: this.deps.db.listTurnNodes(sessionId),
     });
     this.deps.emit({
@@ -376,123 +553,178 @@ export class MultiAgentOrchestrator {
         this.deps.emit({ type: "hygiene_warning", sessionId, nodeId: candNode.id, warnings }),
     };
 
-    let loopRes: RunQAgentTurnResult;
-    if (devProfile.provider === "agy-acp") {
-      const latestBefore = this.deps.getProjectOrThrow(project.id).zonePolicy;
-      loopRes = await runAcpAgentTurn({
-        command: devProfile.cliCommand || "agy",
-        args:
-          devProfile.cliArgs && devProfile.cliArgs.length > 0
-            ? devProfile.cliArgs
-            : ["acp"],
-        cwd: runtime.realRootPath,
-        prompt: formatContextAsAcpPrompt(context),
-        modelId: devProfile.modelId,
-        permissionMode: "workspace",
-        zoneResolver: new ZoneResolver(latestBefore, branchOverrides),
-        signal: abortController.signal,
-        callbacks: devCallbacks,
-      });
+    try {
+      let loopRes: RunQAgentTurnResult;
+      if (devProfile.provider === "agy-acp") {
+        const latestBefore = this.deps.getProjectOrThrow(project.id).zonePolicy;
+        loopRes = await runAcpAgentTurn({
+          command: devProfile.cliCommand || "agy",
+          args: devProfile.cliArgs && devProfile.cliArgs.length > 0 ? devProfile.cliArgs : ["acp"],
+          cwd: runtime.realRootPath,
+          prompt: formatContextAsAcpPrompt(context),
+          modelId: devProfile.modelId,
+          permissionMode: "workspace",
+          requestApproval: (tool,signal)=>this.deps.management.request(project.id,sessionId,candNode.id,runId,tool,signal),
+          zoneResolver: new ZoneResolver(latestBefore, branchOverrides),
+          signal: abortController.signal,
+          callbacks: devCallbacks,
+        });
 
-      const latestAfterAcp = this.deps.getProjectOrThrow(project.id).zonePolicy;
-      const postAudit = await runtime.auditWorkspaceChanges(
-        preTreeHash,
-        latestAfterAcp,
-        branchOverrides,
-      );
-      if (postAudit.readonlyViolations.length > 0) {
-        loopRes.readonlyViolations.push(...postAudit.readonlyViolations);
-        this.deps.emit({
-          type: "readonly_violation",
-          sessionId,
-          nodeId: candNode.id,
-          violations: postAudit.readonlyViolations,
+        const latestAfterAcp = this.deps.getProjectOrThrow(project.id).zonePolicy;
+        const postAudit = await runtime.auditWorkspaceChanges(
+          preTreeHash,
+          latestAfterAcp,
+          branchOverrides,
+        );
+        if (postAudit.readonlyViolations.length > 0) {
+          loopRes.readonlyViolations.push(...postAudit.readonlyViolations);
+          this.deps.emit({
+            type: "readonly_violation",
+            sessionId,
+            nodeId: candNode.id,
+            violations: postAudit.readonlyViolations,
+          });
+        }
+      } else {
+        const { model, streamFn } = this.deps.resolveAgentModelRuntime(devProfile, settings);
+        loopRes = await runQAgentTurn({
+          model,
+          streamFn,
+          initialContext: context,
+          tools,
+          signal: abortController.signal,
+          maxSteps: devProfile.maxSteps ?? settings.maxSteps ?? 0,
+          callbacks: devCallbacks,
         });
       }
-    } else {
-      const { model, streamFn } = this.deps.resolveAgentModelRuntime(devProfile, settings);
-      loopRes = await runQAgentTurn({
-        model,
-        streamFn,
-        initialContext: context,
-        tools,
-        signal: abortController.signal,
-        maxSteps: devProfile.maxSteps ?? settings.maxSteps ?? 0,
-        callbacks: devCallbacks,
+
+      const latestPolicy = this.deps.getProjectOrThrow(project.id).zonePolicy;
+      const postTreeHash = await runtime.snapshotCapture(latestPolicy, branchOverrides);
+      const changedFiles = await runtime.snapshotFiles(preTreeHash, postTreeHash);
+      const hygieneWarnings = await runtime.hygieneCheck(
+        preTreeHash,
+        postTreeHash,
+        latestPolicy,
+        branchOverrides,
+      );
+
+      const persistedMessages: TurnMessageRecord[] = loopRes.messages.map((m, idx) => ({
+        id: uuidv7(),
+        nodeId: candNode.id,
+        seq: idx + 1,
+        role: m.role,
+        payload: m.payload,
+        fileHashes: m.fileHashes,
+        createdAt: Date.now(),
+      }));
+      this.deps.db.insertTurnMessages(persistedMessages);
+
+      candNode.status = loopRes.status;
+      candNode.errorMessage = loopRes.errorMessage;
+      candNode.usage = loopRes.usage;
+      candNode.capsule = loopRes.capsule;
+      candNode.completedAt = Date.now();
+      candNode.codeState = {
+        realHeadCommit,
+        preTreeHash,
+        postTreeHash,
+        changedFiles,
+        readonlyViolations: loopRes.readonlyViolations,
+        hygieneWarnings,
+      };
+      this.deps.db.updateTurnNode(candNode);
+
+      this.deps.emit({
+        type: "tree_updated",
+        sessionId,
+        activeNodeId: this.deps.db.getSession(sessionId)!.activeNodeId,
+        nodes: this.deps.db.listTurnNodes(sessionId),
       });
+      this.deps.emit({
+        type: "multi_agent_progress",
+        sessionId,
+        runId,
+        stage: "development",
+        phaseStatus: candNode.status === "completed" ? "agent_completed" : "agent_failed",
+        agentId: devProfile.id,
+        agentName: devProfile.name,
+        nodeId: candNode.id,
+        message: `${changedFiles.length} 文件变更`,
+      });
+
+      const summary: DevCandidateSummary = {
+        agentId: devProfile.id,
+        agentName: devProfile.name,
+        modelId: devProfile.modelId,
+        provider: devProfile.provider,
+        nodeId: candNode.id,
+        branchName,
+        status: loopRes.status,
+        summary: candNode.capsule?.summary ?? "",
+        changedFilesCount: changedFiles.length,
+        additions: changedFiles.reduce((acc, f) => acc + f.additions, 0),
+        deletions: changedFiles.reduce((acc, f) => acc + f.deletions, 0),
+        readonlyViolations: candNode.codeState.readonlyViolations.length,
+        hygieneWarnings: candNode.codeState.hygieneWarnings.length,
+        fixRound,
+        workspacePath: runtime.realRootPath,
+        baseTreeHash: params.baseTreeHash,
+        treeHash: postTreeHash,
+        checks: [],
+      };
+      candNode.multiAgent!.candidates=[summary];
+      this.deps.db.updateTurnNode(candNode);
+      if(params.checks.length && candNode.status==="completed"){
+        const runner=await this.deps.createIsolatedRuntime(sessionId,"check-"+nodeId,postTreeHash,branchOverrides);
+        await runCandidateChecks(runner,postTreeHash,params.checks,latestPolicy,branchOverrides,abortController.signal,checks=>{
+          summary.checks=checks;
+          this.deps.db.updateTurnNode(candNode);
+        });
+      }
+
+      return { summary, node: candNode, devProfile };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      candNode.status = abortController.signal.aborted ? "aborted" : "failed";
+      candNode.errorMessage = message;
+      candNode.completedAt = Date.now();
+      this.deps.db.updateTurnNode(candNode);
+      this.deps.emit({
+        type: "multi_agent_progress",
+        sessionId,
+        runId,
+        stage: "development",
+        phaseStatus: "agent_failed",
+        agentId: devProfile.id,
+        nodeId: candNode.id,
+        message,
+      });
+      const state = candNode.codeState!;
+      return {
+        node: candNode,
+        devProfile,
+        summary: {
+          agentId: devProfile.id,
+          agentName: devProfile.name,
+          modelId: devProfile.modelId,
+          provider: devProfile.provider,
+          nodeId: candNode.id,
+          branchName,
+          status: candNode.status,
+          summary: message,
+          fixRound,
+          workspacePath: runtime.realRootPath,
+          treeHash: state.postTreeHash,
+          baseTreeHash: params.baseTreeHash,
+          checks: [],
+          changedFilesCount: state.changedFiles.length,
+          additions: state.changedFiles.reduce((sum, f) => sum + f.additions, 0),
+          deletions: state.changedFiles.reduce((sum, f) => sum + f.deletions, 0),
+          readonlyViolations: state.readonlyViolations.length,
+          hygieneWarnings: state.hygieneWarnings.length,
+        },
+      };
     }
-
-    const latestPolicy = this.deps.getProjectOrThrow(project.id).zonePolicy;
-    const postTreeHash = await runtime.snapshotCapture(latestPolicy, branchOverrides);
-    const changedFiles = await runtime.snapshotFiles(preTreeHash, postTreeHash);
-    const hygieneWarnings = await runtime.hygieneCheck(
-      preTreeHash,
-      postTreeHash,
-      latestPolicy,
-      branchOverrides,
-    );
-
-    const persistedMessages: TurnMessageRecord[] = loopRes.messages.map((m, idx) => ({
-      id: uuidv7(),
-      nodeId: candNode.id,
-      seq: idx + 1,
-      role: m.role,
-      payload: m.payload,
-      fileHashes: m.fileHashes,
-      createdAt: Date.now(),
-    }));
-    this.deps.db.insertTurnMessages(persistedMessages);
-
-    candNode.status = loopRes.status;
-    candNode.errorMessage = loopRes.errorMessage;
-    candNode.usage = loopRes.usage;
-    candNode.capsule = loopRes.capsule;
-    candNode.completedAt = Date.now();
-    candNode.codeState = {
-      realHeadCommit,
-      preTreeHash,
-      postTreeHash,
-      changedFiles,
-      readonlyViolations: loopRes.readonlyViolations,
-      hygieneWarnings,
-    };
-    this.deps.db.updateTurnNode(candNode);
-
-    this.deps.emit({ type: "turn_completed", sessionId, node: candNode });
-    this.deps.emit({
-      type: "tree_updated",
-      sessionId,
-      activeNodeId: candNode.id,
-      nodes: this.deps.db.listTurnNodes(sessionId),
-    });
-    this.deps.emit({
-      type: "multi_agent_progress",
-      sessionId,
-      runId,
-      stage: "development",
-      phaseStatus: candNode.status === "completed" ? "agent_completed" : "agent_failed",
-      agentId: devProfile.id,
-      agentName: devProfile.name,
-      nodeId: candNode.id,
-      message: `${changedFiles.length} 文件变更`,
-    });
-
-    const summary: DevCandidateSummary = {
-      agentId: devProfile.id,
-      agentName: devProfile.name,
-      nodeId: candNode.id,
-      branchName,
-      status: loopRes.status,
-      summary: candNode.capsule?.summary ?? "",
-      changedFilesCount: changedFiles.length,
-      additions: changedFiles.reduce((acc, f) => acc + f.additions, 0),
-      deletions: changedFiles.reduce((acc, f) => acc + f.deletions, 0),
-      readonlyViolations: candNode.codeState.readonlyViolations.length,
-      hygieneWarnings: candNode.codeState.hygieneWarnings.length,
-      fixRound,
-    };
-
-    return { summary, node: candNode, devProfile };
   }
 
   private async runReadOnlyTurn(params: {
@@ -559,25 +791,21 @@ export class MultiAgentOrchestrator {
       abortController,
     } = params;
 
-    const runtime = this.deps.getRuntime(project);
     const verdicts: ReviewVerdict[] = [];
 
     for (const cand of targetCandidates) {
       if (abortController.signal.aborted) break;
 
       const latestPolicy = this.deps.getProjectOrThrow(project.id).zonePolicy;
-      if (cand.node.codeState?.postTreeHash) {
-        await runtime.snapshotRestore(
-          cand.node.codeState.postTreeHash,
-          latestPolicy,
-          branchOverrides,
-        );
-      }
-
-      const preTree = cand.node.codeState?.preTreeHash ?? "";
+      const preTree = cand.summary.baseTreeHash ?? cand.node.codeState?.preTreeHash ?? "";
       const postTree = cand.node.codeState?.postTreeHash ?? "";
-      const diffEntries =
-        preTree && postTree ? await runtime.snapshotDiff(preTree, postTree) : [];
+      const runtime = await this.deps.createIsolatedRuntime(
+        sessionId,
+        "review-" + cand.node.id,
+        postTree,
+        branchOverrides,
+      );
+      const diffEntries = preTree && postTree ? await runtime.snapshotDiff(preTree, postTree) : [];
       const diffText =
         diffEntries.length > 0
           ? diffEntries
@@ -602,7 +830,7 @@ export class MultiAgentOrchestrator {
           messagesByNodeId: new Map(),
           manifest: {
             inheritedNodes: [],
-            pinnedArtifacts: spec?.artifactName ? [spec.artifactName] : [],
+            pinnedArtifacts: [],
             injectedFiles: [],
           },
           currentPrompt: "review_placeholder",
@@ -642,7 +870,11 @@ export class MultiAgentOrchestrator {
             spec
               ? `\n共识目标：\n${spec.agreedGoals.join("\n")}\n验收标准：\n${spec.acceptanceCriteria.join("\n")}`
               : "",
-            `\n候选分支：${cand.summary.branchName}（作者: ${cand.summary.agentName}）`,
+            `\n方案代号：${cand.node.id.slice(-8)}`,
+            ...(cand.summary.checks ?? []).map(
+              (c) =>
+                `检查 ${c.name}: exit=${c.exitCode}\n${c.validationError ?? ""}\n${c.stdout}\n${c.stderr}`,
+            ),
             `只读拦截次数：${cand.summary.readonlyViolations}，工作区洁净告警：${cand.summary.hygieneWarnings}`,
             `\n代码变更 Diff：\n${diffText}`,
           ]
@@ -661,7 +893,17 @@ export class MultiAgentOrchestrator {
             agent: rev,
             context: revContext,
             readOnlyTools,
-            cwd: runtime.realRootPath,
+            cwd:
+              rev.provider === "agy-acp"
+                ? (
+                    await this.deps.createIsolatedRuntime(
+                      sessionId,
+                      "review-" + cand.node.id + rev.id,
+                      postTree,
+                      branchOverrides,
+                    )
+                  ).realRootPath
+                : runtime.realRootPath,
             settings,
             signal: abortController.signal,
             onDelta: (delta) =>
@@ -680,6 +922,10 @@ export class MultiAgentOrchestrator {
 
           const rawText = extractFinalAssistantText(loopRes.messages, loopRes.capsule.summary);
           const parsed = parseReviewVerdict(rev, cand.node.id, rawText);
+          parsed.modelId = rev.modelId;
+          parsed.selfReview = rev.id === cand.summary.agentId;
+          parsed.sameModel =
+            cand.summary.provider === rev.provider && cand.summary.modelId === rev.modelId;
           this.deps.emit({
             type: "multi_agent_progress",
             sessionId,
@@ -707,6 +953,7 @@ export class MultiAgentOrchestrator {
   }
 
   private async executeRunAsync(ctx: {
+    revision?: RevisionRequest;
     runId: string;
     project: ProjectRecord;
     sessionId: string;
@@ -727,6 +974,7 @@ export class MultiAgentOrchestrator {
     abortController: AbortController;
   }): Promise<TurnNode> {
     const {
+      revision,
       runId,
       project,
       sessionId,
@@ -747,7 +995,15 @@ export class MultiAgentOrchestrator {
       abortController,
     } = ctx;
 
-    const runtime = this.deps.getRuntime(project);
+    const runtime = await this.deps.getTaskRuntime(sessionId);
+    const cmake = project.zonePolicy.cmakePresets;
+    const checks =
+      input.checks ??
+      Object.entries({
+        configure: cmake?.configureCommand,
+        build: cmake?.buildCommand,
+        test: cmake?.testCommand,
+      }).flatMap(([name, command]) => (command ? [{ name, command }] : []));
     const settings = this.deps.db.getDeepSeekSettings();
 
     const progress = (
@@ -755,6 +1011,10 @@ export class MultiAgentOrchestrator {
       phaseStatus: Extract<WsServerEvent, { type: "multi_agent_progress" }>["phaseStatus"],
       extra?: Partial<Extract<WsServerEvent, { type: "multi_agent_progress" }>>,
     ) => {
+      if (phaseStatus !== "agent_delta")
+        this.deps.db.db
+          .prepare("UPDATE candidate_runs SET phase=?,message=?,node_id=COALESCE(?,node_id) WHERE id=?")
+          .run(stage, extra?.message ?? phaseStatus, extra?.nodeId ?? null, runId);
       this.deps.emit({
         type: "multi_agent_progress",
         sessionId,
@@ -768,7 +1028,17 @@ export class MultiAgentOrchestrator {
     try {
       let stageParentId = baseParentId;
       let specNode: TurnNode | undefined;
-      let spec: ConsensusSpec | undefined;
+      const priorSpec = baseParentId ? this.deps.db.getTurnNode(baseParentId)?.multiAgent : undefined;
+      let spec: ConsensusSpec | undefined =
+        revision?.record.spec ?? (priorSpec?.stage === "requirements" ? priorSpec.spec : undefined);
+      if (
+        priorSpec?.stage === "requirements" &&
+        priorSpec.outcome === "needs_human" &&
+        !stages.includes("requirements") &&
+        !input.clarification?.trim()
+      ) {
+        throw new Error("请明确尚未解决的验收分歧后再开发。");
+      }
       let proposals: RequirementProposal[] | undefined;
 
       // ================= Stage 1: Blind Parallel Requirements Analysis =================
@@ -777,10 +1047,18 @@ export class MultiAgentOrchestrator {
           message: `启动 ${analysts.length} 位需求分析师独立盲审`,
         });
 
+        const isolated = await this.deps.createIsolatedRuntime(
+          sessionId,
+          "analysis-" + runId,
+          baseTreeHash,
+          branchOverrides,
+        );
+        for (const name of manifest.pinnedArtifacts)
+          await isolated.writeScratchArtifact(name, (await runtime.readScratchArtifact(name)).content);
         const latestPolicy = this.deps.getProjectOrThrow(project.id).zonePolicy;
         const ancestors = this.deps.getAncestorChain(sessionId, baseParentId);
         const messagesByNodeId = this.deps.db.getMessagesForNodes(ancestors.map((a) => a.id));
-        const readOnlyTools = createReadOnlyTools(runtime, () => ({
+        const readOnlyTools = createReadOnlyTools(isolated, () => ({
           policy: this.deps.getProjectOrThrow(project.id).zonePolicy,
           branchOverrides,
         }));
@@ -794,7 +1072,7 @@ export class MultiAgentOrchestrator {
             messagesByNodeId,
             manifest,
             currentPrompt: input.prompt,
-            driver: runtime,
+            driver: isolated,
           },
           true,
         );
@@ -835,7 +1113,17 @@ export class MultiAgentOrchestrator {
               agent,
               context: agentContext,
               readOnlyTools,
-              cwd: runtime.realRootPath,
+              cwd:
+                agent.provider === "agy-acp"
+                  ? (
+                      await this.deps.createIsolatedRuntime(
+                        sessionId,
+                        "analyst-" + runId + agent.id,
+                        baseTreeHash,
+                        branchOverrides,
+                      )
+                    ).realRootPath
+                  : isolated.realRootPath,
               settings,
               signal: abortController.signal,
               onDelta: (delta) =>
@@ -862,11 +1150,8 @@ export class MultiAgentOrchestrator {
             ? (prompt: string) =>
                 completeTextViaAcp({
                   command: arbiter.cliCommand || "agy",
-                  args:
-                    arbiter.cliArgs && arbiter.cliArgs.length > 0
-                      ? arbiter.cliArgs
-                      : ["acp"],
-                  cwd: runtime.realRootPath,
+                  args: arbiter.cliArgs && arbiter.cliArgs.length > 0 ? arbiter.cliArgs : ["acp"],
+                  cwd: isolated.realRootPath,
                   prompt,
                   modelId: arbiter.modelId,
                   signal: abortController.signal,
@@ -918,29 +1203,54 @@ export class MultiAgentOrchestrator {
             runId,
             stage: "requirements",
             quorumMode,
-            outcome: "spec_ready",
-            rationale: `${proposals.length} 位分析师独立分析达成共识，规格已写入 /scratch/artifacts/${artifact.name}。`,
+            outcome:
+              spec.clarifyWeight || spec.rejectWeight || spec.divergences.length
+                ? "needs_human"
+                : "spec_ready",
+            rationale: `${proposals.length} 位分析师已提交意见，规格已写入 /scratch/artifacts/${artifact.name}。`,
             spec,
             proposals,
+            continuation: stages.includes("development")
+              ? {
+                  stages: stages.filter((s) => s !== "requirements"),
+                  developerAgentIds: developers.map((d) => d.id),
+                  reviewerAgentIds: reviewers.map((r) => r.id),
+                  arbiterAgentId: arbiter?.id,
+                  checks,
+                  maxFixLoops,
+                  quorumMode,
+                }
+              : undefined,
           },
           createdAt: now,
           completedAt: now,
         };
 
         this.deps.db.insertTurnNode(specNode);
-        this.deps.db.updateSessionActive(sessionId, specNode.id, baseBranch);
+        const stopAtSpec =
+          specNode.multiAgent!.outcome === "needs_human" ||
+          (!stages.includes("development") && !stages.includes("review"));
+        if (stopAtSpec) this.deps.db.updateSessionActive(sessionId, specNode.id, baseBranch);
         stageParentId = specNode.id;
 
         this.deps.emit({
           type: "tree_updated",
           sessionId,
-          activeNodeId: specNode.id,
+          activeNodeId: stopAtSpec ? specNode.id : baseParentId,
           nodes: this.deps.db.listTurnNodes(sessionId),
         });
         progress("requirements", "stage_completed", {
           nodeId: specNode.id,
-          outcome: "spec_ready",
+          outcome: specNode.multiAgent!.outcome,
         });
+        if (specNode.multiAgent!.outcome === "needs_human") {
+          progress("decision", "run_completed", {
+            nodeId: specNode.id,
+            outcome: "needs_human",
+            message: "请确认需求分歧后继续。",
+          });
+          return specNode;
+        }
       }
 
       // If only requirements stage was requested, return the spec node cleanly
@@ -954,9 +1264,35 @@ export class MultiAgentOrchestrator {
 
       // ================= Stage 2: Development (Single or Competitive Branches) =================
       const activeCandidates: ActiveCandidateState[] = [];
-      const candidateHistory: DevCandidateSummary[] = [];
+      let baselineChecks = revision?.record.baselineChecks;
+      const candidateHistory: DevCandidateSummary[] = [...(revision?.record.candidates ?? [])];
+      if (revision) {
+        const latest = new Map(candidateHistory.map((c) => [c.agentId, c]));
+        for (const summary of latest.values()) {
+          if (summary.agentId === revision.candidate.agentId) continue;
+          const node = this.deps.db.getTurnNode(summary.nodeId),
+            devProfile = this.deps.db.getAgentProfile(summary.agentId);
+          if (node && devProfile) activeCandidates.push({ node, devProfile, summary });
+        }
+      }
 
       if (stages.includes("development")) {
+        if (checks.length && !baselineChecks) {
+          const baselineRunner = await this.deps.createIsolatedRuntime(
+            sessionId,
+            "baseline-" + runId,
+            baseTreeHash,
+            branchOverrides,
+          );
+          baselineChecks = await runCandidateChecks(
+            baselineRunner,
+            baseTreeHash,
+            checks,
+            project.zonePolicy,
+            branchOverrides,
+            abortController.signal,
+          );
+        }
         progress("development", "started", {
           message: `启动 ${developers.length} 个开发 Agent 实现功能`,
         });
@@ -984,36 +1320,41 @@ export class MultiAgentOrchestrator {
               .join("\n")
           : input.prompt;
 
-        for (let idx = 0; idx < developers.length; idx++) {
-          if (abortController.signal.aborted) break;
-          const dev = developers[idx]!;
-          const latestPolicy = this.deps.getProjectOrThrow(project.id).zonePolicy;
-          if (idx > 0) {
-            await runtime.snapshotRestore(baseTreeHash, latestPolicy, branchOverrides);
-          }
-
-          const candBranch =
-            developers.length > 1 ? `${baseBranch}/cand-${idx + 1}` : baseBranch;
-          const result = await this.runDevNode({
-            runId,
-            project,
-            sessionId,
-            parentId: stageParentId,
-            branchName: candBranch,
-            promptTitle:
-              developers.length > 1
-                ? `[候选实现 #${idx + 1} · ${dev.name}] ${input.prompt}`
-                : input.prompt,
-            effectivePrompt: devTaskPrompt,
-            manifest: devManifest,
-            branchOverrides,
-            devProfile: dev,
-            preTreeHash: baseTreeHash,
-            realHeadCommit,
-            settings,
-            fixRound: 0,
-            abortController,
-          });
+        const completed = await Promise.allSettled(
+          developers.map(async (dev, idx) => {
+            const candBranch = revision?.candidate.branchName ?? `${baseBranch}/cand-${idx + 1}`;
+            return this.runDevNode({
+              runId,
+              quorumMode,
+              project,
+              sessionId,
+              parentId: revision?.candidate.nodeId ?? stageParentId,
+              branchName: candBranch,
+              promptTitle:
+                developers.length > 1
+                  ? `[候选实现 #${idx + 1} · ${dev.name}] ${input.prompt}`
+                  : input.prompt,
+              effectivePrompt: [devTaskPrompt, input.clarification?.trim()]
+                .filter(Boolean)
+                .join("\n\n"),
+              manifest: revision
+                ? this.deps.buildDefaultManifest(sessionId, revision.candidate.nodeId)
+                : devManifest,
+              branchOverrides,
+              devProfile: dev,
+              preTreeHash: revision?.candidate.treeHash ?? baseTreeHash,
+              realHeadCommit,
+              settings,
+              fixRound: revision ? revision.candidate.fixRound + 1 : 0,
+              checks,
+              baseTreeHash,
+              abortController,
+            });
+          }),
+        );
+        for (const entry of completed) {
+          if (entry.status === "rejected") throw entry.reason;
+          const result = entry.value;
           activeCandidates.push(result);
           candidateHistory.push(result.summary);
         }
@@ -1065,7 +1406,7 @@ export class MultiAgentOrchestrator {
           runId,
           project,
           sessionId,
-          targetCandidates: reviewTargets,
+          targetCandidates: revision?reviewTargets.filter(c=>c.summary.agentId===revision.candidate.agentId):reviewTargets,
           reviewers,
           spec,
           taskPrompt: input.prompt,
@@ -1075,6 +1416,10 @@ export class MultiAgentOrchestrator {
           abortController,
         });
         reviewEval = roundResult.evaluation;
+        if(revision){
+          const retained=revision.record.tallies?.filter(t=>reviewTargets.some(c=>c.node.id===t.candidateNodeId && c.summary.agentId!==revision.candidate.agentId)).flatMap(t=>t.verdicts)??[];
+          reviewEval=evaluateReviewConsensus(reviewTargets.map(c=>c.summary),[...retained,...roundResult.verdicts],quorumMode);
+        }
 
         while (
           reviewEval.outcome === "changes_requested" &&
@@ -1090,14 +1435,6 @@ export class MultiAgentOrchestrator {
           const targetCand = activeCandidates[targetIdx]!;
 
           fixRoundsUsed += 1;
-          const latestPolicy = this.deps.getProjectOrThrow(project.id).zonePolicy;
-          if (targetCand.node.codeState?.postTreeHash) {
-            await runtime.snapshotRestore(
-              targetCand.node.codeState.postTreeHash,
-              latestPolicy,
-              branchOverrides,
-            );
-          }
 
           const candVerdicts = roundResult.verdicts.filter(
             (v) => v.candidateNodeId === targetCand.node.id,
@@ -1119,6 +1456,7 @@ export class MultiAgentOrchestrator {
           const fixManifest = this.deps.buildDefaultManifest(sessionId, targetCand.node.id);
           const fixed = await this.runDevNode({
             runId,
+            quorumMode,
             project,
             sessionId,
             parentId: targetCand.node.id,
@@ -1132,6 +1470,8 @@ export class MultiAgentOrchestrator {
             realHeadCommit,
             settings,
             fixRound: fixRoundsUsed,
+            checks,
+            baseTreeHash,
             abortController,
           });
 
@@ -1163,48 +1503,29 @@ export class MultiAgentOrchestrator {
       // ================= Stage 4: Collective Decision / Merge Node =================
       progress("decision", "started", { message: "正在落盘多 Agent 共同决策结果节点..." });
 
-      const winningCandidateId =
-        reviewEval?.winningCandidateNodeId ?? activeCandidates[0]?.node.id;
-      const primaryParentId = winningCandidateId ?? stageParentId;
+      const winningCandidateId = reviewEval?.winningCandidateNodeId;
+      const primaryParentId = stageParentId;
       const allCandIds = activeCandidates.map((c) => c.node.id);
       const secondaryParentIds = allCandIds.filter((id) => id !== primaryParentId);
 
-      const latestPolicy = this.deps.getProjectOrThrow(project.id).zonePolicy;
-      let finalTreeHash = baseTreeHash;
-      let finalOutcome: CollectiveDecisionRecord["outcome"] = reviewEval?.outcome ?? "approved";
-      let finalRationale =
-        reviewEval?.rationale ??
-        (activeCandidates.length > 1
-          ? "多开发分支均已完成（未启用 Review 阶段），请对比选择要采纳的候选分支。"
-          : `开发 Agent ${activeCandidates[0]?.summary.agentName ?? ""} 已完成实现。`);
-
-      if (!reviewEval && activeCandidates.length > 1) {
-        finalOutcome = "needs_human";
-      }
-
-      if (stages.includes("review") && finalOutcome === "rejected" && stages.includes("development")) {
-        finalTreeHash = baseTreeHash;
-        await runtime.snapshotRestore(baseTreeHash, latestPolicy, branchOverrides);
-      } else if (winningCandidateId) {
-        const winNode = this.deps.db.getTurnNode(winningCandidateId);
-        if (winNode?.codeState?.postTreeHash) {
-          finalTreeHash = winNode.codeState.postTreeHash;
-          await runtime.snapshotRestore(finalTreeHash, latestPolicy, branchOverrides);
-        }
-      }
-
-      const finalChangedFiles = await runtime.snapshotFiles(baseTreeHash, finalTreeHash);
+      const finalTreeHash = baseTreeHash;
+      const finalOutcome: CollectiveDecisionRecord["outcome"] = activeCandidates.length
+        ? "needs_human"
+        : (reviewEval?.outcome ?? "approved");
+      const finalRationale = reviewEval?.rationale ?? "候选已完成，请根据代码与验证记录选择。";
+      const finalChangedFiles: NonNullable<TurnNode["codeState"]>["changedFiles"] = [];
       const decisionRecord: CollectiveDecisionRecord = {
         runId,
         stage: "decision",
         quorumMode,
         outcome: finalOutcome,
         winningCandidateNodeId: winningCandidateId,
-        winningAgentName:
-          reviewEval?.winningAgentName ?? activeCandidates[0]?.summary.agentName,
+        winningAgentName: reviewEval?.winningAgentName,
         rationale: finalRationale,
         spec,
         proposals,
+        checkPlan: checks,
+        baselineChecks,
         candidates: candidateHistory.length > 0 ? candidateHistory : undefined,
         tallies: reviewEval?.tallies,
         fixRoundsUsed,
@@ -1241,13 +1562,8 @@ export class MultiAgentOrchestrator {
         contextManifest: manifest,
         zoneOverride: input.zoneOverride,
         capsule: {
-          summary: finalRationale.slice(0, 500),
-          decisions: [
-            `Outcome: ${finalOutcome}`,
-            ...(decisionRecord.winningAgentName
-              ? [`Winner: ${decisionRecord.winningAgentName}`]
-              : []),
-          ],
+          summary: activeCandidates.length ? "候选等待人工选择。" : finalRationale,
+          decisions: [],
           touchedFiles: finalChangedFiles.map((f) => f.path),
           estimatedTokens: 64,
         },
@@ -1265,11 +1581,12 @@ export class MultiAgentOrchestrator {
       };
 
       this.deps.db.insertTurnNode(decisionNode);
-      this.deps.db.updateSessionActive(sessionId, decisionNode.id, baseBranch);
+      if (!activeCandidates.length)
+        this.deps.db.updateSessionActive(sessionId, decisionNode.id, baseBranch);
       this.deps.emit({
         type: "tree_updated",
         sessionId,
-        activeNodeId: decisionNode.id,
+        activeNodeId: this.deps.db.getSession(sessionId)!.activeNodeId,
         nodes: this.deps.db.listTurnNodes(sessionId),
       });
       progress("decision", "run_completed", {
@@ -1282,99 +1599,5 @@ export class MultiAgentOrchestrator {
     } finally {
       this.activeRuns.delete(runId);
     }
-  }
-
-  async resolveDecision(
-    sessionId: string,
-    input: ResolveDecisionInput,
-  ): Promise<{ node: TurnNode; nodes: TurnNode[]; session: SessionRecord }> {
-    const { project } = this.deps.getSessionOrThrow(sessionId);
-    const decisionNode = this.deps.db.getTurnNode(input.decisionNodeId);
-    if (!decisionNode || decisionNode.sessionId !== sessionId || !decisionNode.multiAgent) {
-      throw new Error(`Decision node not found: ${input.decisionNodeId}`);
-    }
-
-    const runtime = this.deps.getRuntime(project);
-    const branchOverrides = this.deps.resolveEffectiveBranchOverrides(
-      sessionId,
-      decisionNode.id,
-    );
-    const preTreeHash = decisionNode.codeState?.preTreeHash;
-    let nextPostTreeHash = decisionNode.codeState?.postTreeHash ?? preTreeHash ?? "";
-    let chosenCandidateId = decisionNode.multiAgent.winningCandidateNodeId;
-    let chosenAgentName = decisionNode.multiAgent.winningAgentName;
-    let nextOutcome: CollectiveDecisionRecord["outcome"] = "approved";
-
-    if (input.action === "adopt_candidate") {
-      const targetCandId = input.candidateNodeId ?? chosenCandidateId;
-      if (!targetCandId) {
-        throw new Error("Missing candidateNodeId for adopt_candidate.");
-      }
-      const candNode = this.deps.db.getTurnNode(targetCandId);
-      if (!candNode || candNode.sessionId !== sessionId || !candNode.codeState) {
-        throw new Error(`Candidate node not found: ${targetCandId}`);
-      }
-      await runtime.snapshotRestore(
-        candNode.codeState.postTreeHash,
-        project.zonePolicy,
-        branchOverrides,
-      );
-      nextPostTreeHash = candNode.codeState.postTreeHash;
-      chosenCandidateId = candNode.id;
-      chosenAgentName = candNode.agentName ?? chosenAgentName;
-      nextOutcome = "approved";
-    } else if (input.action === "approve_as_is") {
-      if (nextPostTreeHash) {
-        await runtime.snapshotRestore(nextPostTreeHash, project.zonePolicy, branchOverrides);
-      }
-      nextOutcome = "approved";
-    } else if (input.action === "reject") {
-      if (preTreeHash) {
-        await runtime.snapshotRestore(preTreeHash, project.zonePolicy, branchOverrides);
-        nextPostTreeHash = preTreeHash;
-      }
-      nextOutcome = "rejected";
-    }
-
-    const changedFiles =
-      preTreeHash && nextPostTreeHash
-        ? await runtime.snapshotFiles(preTreeHash, nextPostTreeHash)
-        : [];
-
-    decisionNode.multiAgent = {
-      ...decisionNode.multiAgent,
-      outcome: nextOutcome,
-      winningCandidateNodeId: chosenCandidateId,
-      winningAgentName: chosenAgentName,
-      humanOverride: {
-        chosenCandidateNodeId: chosenCandidateId,
-        decision: input.action === "reject" ? "reject" : "approve",
-        note: input.note,
-        decidedAt: Date.now(),
-      },
-    };
-
-    if (decisionNode.codeState) {
-      decisionNode.codeState = {
-        ...decisionNode.codeState,
-        postTreeHash: nextPostTreeHash,
-        changedFiles,
-      };
-    }
-
-    this.deps.db.updateTurnNode(decisionNode);
-    this.deps.db.updateSessionActive(sessionId, decisionNode.id, decisionNode.branchName);
-
-    const updatedSession = this.deps.db.getSession(sessionId)!;
-    const nodes = this.deps.db.listTurnNodes(sessionId);
-
-    this.deps.emit({
-      type: "tree_updated",
-      sessionId,
-      activeNodeId: decisionNode.id,
-      nodes,
-    });
-
-    return { node: decisionNode, nodes, session: updatedSession };
   }
 }
