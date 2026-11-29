@@ -5,10 +5,11 @@ import {connect,parse,show,Failure,get,project} from "../src/client.mjs";
 async function terminal(flags){
   if(!process.stdin.isTTY||flags["no-input"])throw new Failure(3,"需要命令或交互式终端。使用 qh help 查看命令。");
   const prompt=createInterface({input:process.stdin,output:process.stdout});
-  const proj=await project(flags.project), task=flags.task??proj.activeSessionId;
+  const proj=flags.task ? (await get("sessions/"+encodeURIComponent(flags.task)+"/tree")).project : await project(flags.project), task=flags.task??proj.activeSessionId;
   if(!task)throw new Failure(3,"请先运行 qh task new 创建任务");
   let dual=false,models=flags.models, selected=task;
-  console.log(proj.name+" · "+task+"  /help  /exit");
+  const model=await execute(["model","current"],{...flags,task});
+  console.log(proj.name+" · "+task+" · "+model.model+"  /model  /ask  /resume  /help  /exit");
   try{for(;;){
     const line=(await prompt.question(dual?"A+B › ":"qh › ")).trim();if(!line)continue;
     if(line==="/quit"||line==="/exit")break;
@@ -22,6 +23,18 @@ async function terminal(flags){
         show(d,false);if(d.phase==="ready"){const choice=(await prompt.question("采纳 A / B / A+B，回车直接继续 › ")).trim().toUpperCase();if(choice)show(await execute(["discuss","choose",selected,out.nodeId,choice],local),false);}continue;
       }
       if(line[0]!=="/"){show(await execute(["task","continue",selected],{...local,text:line}),false);continue;}
+      if(verb==="/model" && tail.length===0){
+        const {agents}=await get("agents");
+        const options=agents.filter(a=>a.enabled && (a.hasApiKey || a.provider==="openai-compatible"));
+        console.log("当前模型 "+(await execute(["model","current"],local)).model);
+        console.log(["0  全局默认",...options.map((a,i)=>(i+1)+"  "+a.modelId+(a.name===a.modelId?"":" · "+a.name))].join("\n"));
+        const answer=(await prompt.question("选择编号，回车保留当前模型 › ")).trim();
+        if(answer){
+          if(!/^\d+$/.test(answer)||Number(answer)>options.length)throw new Failure(2,"无效的模型编号");
+          show(await execute(["model","use",Number(answer)===0?"default":options[Number(answer)-1].id],local),false);
+        }
+        continue;
+      }
       const command=parse([verb.slice(1),...tail]);
       const out=await execute(command.args,{...local,...command.flags});show(out,false);
       if(out?.session?.id)selected=out.session.id;
@@ -38,7 +51,9 @@ try{
     await connect();
     if(!args.length)await terminal(flags);else{
       const value=await execute(args,flags);
-      if(!flags.json&&args[0]==="tree")console.log(value.nodes.map((n,i)=>String(i+1).padStart(3)+" "+(n.id===value.session.activeNodeId?"*":" ")+n.branchName+"  "+(n.userPrompt.split("\n")[0]||n.kind)+"  "+n.id).join("\n"));
+      if(args[0]==="resume" && process.stdin.isTTY && !flags.json && !flags["no-input"]){
+        await terminal({...flags,task:value.session.id});
+      } else if(!flags.json&&args[0]==="tree")console.log(value.nodes.map((n,i)=>String(i+1).padStart(3)+" "+(n.id===value.session.activeNodeId?"*":" ")+n.branchName+"  "+(n.userPrompt.split("\n")[0]||n.kind)+"  "+n.id).join("\n"));
       else show(value,flags.json);
     }
   }

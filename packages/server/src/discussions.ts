@@ -14,6 +14,7 @@ import type {
   WsServerEvent,
 } from "@qharness/shared";
 import { QHarnessDb } from "./db.js";
+import { DiscussionFiles, snapshotTools, type DiscussionSnapshot } from "./discussion-snapshot.js";
 
 type Pair<T> = Record<DiscussionSlot, T>;
 const slots: DiscussionSlot[] = ["A", "B"];
@@ -27,6 +28,7 @@ export interface FrozenInput {
   participants: Participant[];
   outputLimit: number;
   omittedMessages: number;
+  snapshot?: DiscussionSnapshot;
 }
 interface Call extends DiscussionAttempt {
   output: string | null;
@@ -67,17 +69,18 @@ export function acpIdentity(p: AgentProfile): Participant {
 }
 export function identity(agentId: string, name: string, rt: AgentModelRuntime): Participant {
   const m = rt.model;
+  const configuration = [m.provider, m.api, m.baseUrl, m.id, m.reasoning, m.contextWindow, m.maxTokens];
+  if (rt.reasoningEffort) configuration.push(rt.reasoningEffort);
   return {
     agentId,
     name,
     provider: m.provider,
     modelId: m.id,
     reasoning: m.reasoning,
+    ...(rt.reasoningEffort ? { reasoningEffort: rt.reasoningEffort } : {}),
     maxTokens: m.maxTokens,
     contextWindow: m.contextWindow,
-    configurationHash: digest(
-      JSON.stringify([m.provider, m.api, m.baseUrl, m.id, m.reasoning, m.contextWindow, m.maxTokens]),
-    ),
+    configurationHash: digest(JSON.stringify(configuration)),
   };
 }
 export function freezeInput(
@@ -88,6 +91,7 @@ export function freezeInput(
   runtimes: AgentModelRuntime[],
   dual: boolean,
   fixedLabels:string[]=[],
+  snapshot?: DiscussionSnapshot,
 ): FrozenInput {
   const commonWindow = Math.min(...runtimes.map((r) => r.model.contextWindow));
   const outputLimit = runtimes.length
@@ -101,7 +105,8 @@ export function freezeInput(
   if (dual) {
     // Byte count is a conservative estimate across different tokenizers. Reserve room for both
     // independent answers, the review instruction and the next generated answer.
-    const budget = commonWindow - 3 * outputLimit - 256;
+    const budget = commonWindow - Math.max(3 * outputLimit + 256,
+      snapshot ? outputLimit + Buffer.byteLength(JSON.stringify(snapshotTools)) + 2048 : 0);
     while (Buffer.byteLength(canonicalPrompt) > budget && context.messages.length > 1) {
       const start = context.messages.findIndex(
         (m, i) =>
@@ -131,11 +136,12 @@ export function freezeInput(
     participants,
     outputLimit,
     omittedMessages,
+    ...(snapshot ? { snapshot } : {}),
   };
   return { inputId: digest(JSON.stringify(value)), ...value };
 }
 
-/** A fresh tool-free provider call. Abort also settles adapters which return a late result. */
+/** A frozen turn. Only new discussion drafts receive a scoped snapshot reader. */
 export async function readOnlyAnswer(
   rt: AgentModelRuntime,
   prompt: string,
@@ -143,6 +149,7 @@ export async function readOnlyAnswer(
   limit: number,
   signal: AbortSignal,
   onDelta?: (text: string) => void,
+  files?: DiscussionFiles,
 ) {
   signal.throwIfAborted();
   const timeout = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
@@ -153,25 +160,63 @@ export async function readOnlyAnswer(
     if (timeout.aborted) rejectAbort();
   });
   const call = async () => {
-    const stream = await rt.streamFn(
-      rt.model,
-      { messages: [{ role: "user", content: prompt, timestamp }] },
-      { signal: timeout, maxTokens: limit },
-    );
-    for await (const ev of stream) {
+    const messages: Context["messages"] = [{ role: "user", content: prompt, timestamp }];
+    let callsLeft = files ? 12 : 0;
+    let evidenceBytes = 0;
+    for (;;) {
       timeout.throwIfAborted();
-      if (ev.type === "text_delta") onDelta?.(ev.delta);
+      const tools = callsLeft > 0 ? snapshotTools : undefined;
+      const stream = await rt.streamFn(rt.model, {
+        messages: [...messages], ...(tools ? { tools } : {}),
+      }, { signal: timeout, maxTokens: limit });
+      for await (const ev of stream) {
+        timeout.throwIfAborted();
+        if (ev.type === "text_delta") onDelta?.(ev.delta);
+      }
+      const msg = await stream.result();
+      timeout.throwIfAborted();
+      if (msg.stopReason === "stop") {
+        const answer = msg.content.filter(b => b.type === "text").map(b => b.text).join("\n");
+        if (!answer.trim()) throw new Error("模型返回了空答复。");
+        return answer;
+      }
+      if (msg.stopReason !== "toolUse" || !files || !tools)
+        throw new Error(msg.errorMessage || "Incomplete model response (" + msg.stopReason + ")");
+      const requests = msg.content.filter(b => b.type === "toolCall");
+      if (!requests.length || requests.length > 16) throw new Error("模型返回的快照工具调用数量无效。");
+      messages.push(msg);
+      // Bound the whole transcript (including provider reasoning), not just each excerpt.
+      let room = Math.min(48 * 1024 - evidenceBytes, rt.model.contextWindow - limit - 512
+        - Buffer.byteLength(JSON.stringify(tools)) - Buffer.byteLength(JSON.stringify(messages))
+        - requests.length * 256);
+      for (const request of requests) {
+        timeout.throwIfAborted();
+        let result: string, isError = false;
+        if (callsLeft <= 0 || room < 128) {
+          result = "已达到本轮查阅预算，请根据已经取得的材料完成初答。";
+          callsLeft = 0;
+          isError = true;
+        } else {
+          callsLeft--;
+          try { result = await files.execute(request.name, request.arguments, timeout); }
+          catch (err) {
+            timeout.throwIfAborted();
+            result = err instanceof Error ? err.message : String(err);
+            isError = true;
+          }
+          const bytes = Buffer.from(result);
+          const budget = Math.min(8192, room);
+          if (bytes.length > budget) result = bytes.subarray(0, budget - 48).toString("utf8") + "\n[结果截断，请缩小范围]";
+          const used = Buffer.byteLength(result);
+          room -= used;
+          evidenceBytes += used;
+          if (room < 128) callsLeft = 0;
+          if (!callsLeft) result += "\n查阅预算已用完，请直接完成初答。";
+        }
+        messages.push({ role: "toolResult", toolCallId: request.id, toolName: request.name,
+          content: [{ type: "text", text: result }], isError, timestamp });
+      }
     }
-    const msg = await stream.result();
-    timeout.throwIfAborted();
-    if (msg.stopReason !== "stop")
-      throw new Error(msg.errorMessage || "Incomplete model response (" + msg.stopReason + ")");
-    const text = msg.content
-      .filter((b) => b.type === "text")
-      .map((b) => b.text)
-      .join("\n");
-    if (!text.trim()) throw new Error("模型返回了空答复。");
-    return text;
   };
   try {
     return await Promise.race([call(), cancelled]);
@@ -335,8 +380,9 @@ export class DiscussionStore {
       this.store.db.prepare("UPDATE wb_discussions SET phase=? WHERE node_id=?").run(phase, node.id),
     );
   }
-  async run(node: TurnNode, rt: Pair<AgentModelRuntime>, signal: AbortSignal) {
+  async run(node: TurnNode, rt: Pair<AgentModelRuntime>, signal: AbortSignal, files?: DiscussionFiles) {
     const input = this.input(node.sessionId, node.id);
+    if (input.snapshot && !files) throw new Error("无法打开本轮固定的工程快照。");
     for (const phase of ["draft", "cross"] as const) {
       signal.throwIfAborted();
       const calls = this.calls(node.id);
@@ -386,6 +432,7 @@ export class DiscussionStore {
                     .run(partial, ...where);
                 }
               },
+              phase === "draft" && input.snapshot ? files : undefined,
             );
             signal.throwIfAborted();
             this.update(node.sessionId, node.id, phase, () =>

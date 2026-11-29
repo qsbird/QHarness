@@ -21,7 +21,8 @@ import type {
   ZonePolicy,
 } from "@qharness/shared";
 import { SessionTreeService, type SessionTreeServiceOptions } from "./session-tree-service.js";
-import { WorkbenchStore } from "./workbench-store.js";
+import { issue, WorkbenchStore } from "./workbench-store.js";
+import { assertLocalDocumentRequest, importDocument, MAX_DOCUMENT_REQUEST_BYTES } from "./import-document.js";
 import { workbenchRoute } from "./workbench-routes.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -38,10 +39,15 @@ const MIME_TYPES: Record<string, string> = {
   ".ico": "image/x-icon",
 };
 
-async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+async function readJsonBody<T>(req: IncomingMessage, maxBytes = Infinity): Promise<T> {
+  if (Number(req.headers["content-length"]) > maxBytes) throw issue(413, "文档请求超过大小上限。");
   const chunks: Buffer[] = [];
+  let size = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    if (size > maxBytes) throw issue(413, "文档请求超过大小上限。");
+    chunks.push(bytes);
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {} as T;
@@ -130,6 +136,14 @@ export function createQHarnessServer(
     const method = req.method ?? "GET";
 
     try {
+      const documentRoute = /^\/api\/sessions\/([^/]+)\/import-document$/.exec(pathname);
+      if (documentRoute && method === "POST") {
+        assertLocalDocumentRequest(req);
+        if (!service.db.getSession(decodeURIComponent(documentRoute[1]!))) throw issue(404, "找不到这个任务。");
+        const source = await readJsonBody<unknown>(req, MAX_DOCUMENT_REQUEST_BYTES);
+        res.setHeader("Cache-Control", "no-store");
+        return sendJson(res, 200, await importDocument(source));
+      }
       const handled=await workbenchRoute(service,workbench,req,urlObj,()=>readJsonBody(req));
       if(handled){
         return sendJson(res,handled.status,handled.body);

@@ -1,4 +1,4 @@
-import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -10,6 +10,7 @@ import type { DiscussionChoice, WsServerEvent } from "@qharness/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionTreeService } from "../src/session-tree-service.js";
 import { DiscussionStore, freezeInput } from "../src/discussions.js";
+import { DiscussionFiles } from "../src/discussion-snapshot.js";
 import { replaceSelection } from "../src/selected-edit.js";
 
 const model = {
@@ -32,13 +33,12 @@ const usage = {
   cacheRead: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
-const pair = { agentAId: "agent-analyst-arch", agentBId: "agent-dev-cpp" };
 type Request = {
   slot: string;
   prompt: string;
   context: Context;
   finish: (text: string, failed?: boolean) => void;
-  tool: (name: string, args: Record<string, string>) => void;
+  tool: (name: string, args: Record<string, string | number>) => void;
   delta: (text: string) => void;
 };
 const cleanup: Array<() => void> = [];
@@ -103,6 +103,7 @@ async function setup() {
       return stream;
     },
   });
+  const pair = {agentAId:"", agentBId:""};
   const settings = {
     dataDir: path.join(dir, "data"),
     onEvent: (e: WsServerEvent) => events.push(e),
@@ -112,6 +113,10 @@ async function setup() {
     },
   };
   const svc = new SessionTreeService(settings);
+  const modelConnection = (id: string) => svc.createAgent({name:id, modelId:id, provider:"openai-compatible",
+    baseUrl:"http://localhost", enabled:true, thinkingEnabled:false}).id;
+  pair.agentAId=modelConnection("fixture-A");
+  pair.agentBId=modelConnection("fixture-B");
   cleanup.push(() => svc.close());
   const { session } = await svc.createProject({ rootPath: repo });
   const start = () =>
@@ -121,22 +126,100 @@ async function setup() {
       mode: "discuss",
       discussion: pair,
     });
-  return { svc, id: session.id, start, calls, events, repo, settings };
+  return { svc, id: session.id, start, calls, events, repo, settings, pair };
 }
 describe("frozen workbench turns", () => {
+  it("pins referenced file lines to the submission tree and keeps one-turn material out of later inputs", async () => {
+    const {svc,id,calls,pair} = await setup();
+    const parentId = svc.db.getSession(id)!.activeNodeId!;
+    const path = "src/calculator.cpp";
+    expect(await svc.searchReferenceFiles(id,parentId,"calculator.cpp")).toContain(path);
+    const file = await svc.operations.file(id,parentId,"new",path);
+    const ref = {kind:"file" as const,path,blobHash:file.blobHash,startLine:1,endLine:1};
+    await expect(svc.startTurn(id,{parentId,prompt:"stale",references:[{...ref,blobHash:"outdated"}]})).rejects.toThrow("已变化");
+    await expect(svc.startTurn(id,{parentId,prompt:"hidden",references:[{...ref,path:".git/config"}]})).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+    const material = svc.workbench.attach(id,"persistent.log","task-wide-log-marker");
+    const run = await svc.startTurn(id,{parentId,prompt:"read the supplied log",references:[
+      ref,{kind:"text",name:"trace",content:"only-this-turn-marker"},
+    ]});
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    const original = svc.discussions.input(id,run.node.id).canonicalPrompt;
+    expect(original).toContain(path + " L1–1 blob=" + file.blobHash);
+    expect(original).toContain("task-wide-log-marker");
+    expect(original).toContain("only-this-turn-marker");
+    calls[0]!.finish("acknowledged");
+    await run.completion;
+    svc.workbench.detach(id,material.name,material.hash);
+    const dual = await svc.startTurn(id,{parentId:run.node.id,prompt:"compare",mode:"discuss",discussion:pair,
+      references:[{kind:"text",name:"new note",content:"dual-only-marker"}]});
+    await vi.waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls[1]!.context).toEqual(calls[2]!.context);
+    const following = svc.discussions.input(id,dual.node.id).canonicalPrompt;
+    expect(following).toContain("dual-only-marker");
+    expect(following).not.toContain("only-this-turn-marker");
+    expect(following).not.toContain("task-wide-log-marker");
+    expect(svc.discussions.input(id,run.node.id).canonicalPrompt).toBe(original);
+    svc.abortTurn(dual.node.id);
+    await dual.completion;
+  },60000);
+  it("limits ordinary questions and retries to inspection tools, including unadvertised calls", async () => {
+    const { svc, id, calls, pair } = await setup();
+    const acp = svc.createAgent({name:"fixture-acp",modelId:"fixture",provider:"agy-acp",enabled:true,baseUrl:"",thinkingEnabled:false});
+    const head = svc.db.getSession(id)!.activeNodeId;
+    await expect(svc.startTurn(id,{parentId:head,prompt:"Inspect",readOnly:true,agentId:acp.id})).rejects.toThrow("不支持本轮只读");
+    expect(svc.db.getSession(id)!.activeNodeId).toBe(head);
+    svc.db.setReplyModel(id, pair.agentBId);
+    const run = await svc.startTurn(id, {parentId: svc.db.getSession(id)!.activeNodeId, prompt:"Inspect", readOnly:true});
+    expect(run.node.contextManifest.turn?.readOnly).toBe(true);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]!.slot).toBe("B");
+    const tools = calls[0]!.context.tools!.map(t => t.name).sort();
+    expect(tools).toEqual(["grep_files","list_files","read_file","read_scratch_artifact"]);
+    calls[0]!.tool("write_file", {path:"src/denied.cpp",contents:"unexpected"});
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]!.context.messages.at(-1)).toMatchObject({role:"toolResult",isError:true});
+    calls[1]!.tool("read_file", {path:"CMakeLists.txt"});
+    await vi.waitFor(() => expect(calls).toHaveLength(3));
+    const read = calls[2]!.context.messages.at(-1);
+    expect(read).toMatchObject({role:"toolResult",isError:false});
+    expect(JSON.stringify(read)).toContain("cmake_minimum_required");
+    calls[2]!.finish("offline", true);
+    expect((await run.completion).status).toBe("failed");
+    svc.db.setReplyModel(id, pair.agentAId);
+    const retry = await svc.retryTurn(id,run.node.id);
+    await vi.waitFor(() => expect(calls).toHaveLength(4));
+    expect(calls[3]!.slot).toBe("B");
+    expect(calls[3]!.context.tools!.map(t=>t.name).sort()).toEqual(tools);
+    expect(svc.steerTurn(run.node.id,"also summarize tests")).toBe(true);
+    calls[3]!.finish("first answer");
+    await vi.waitFor(() => expect(calls).toHaveLength(5));
+    expect(calls[4]!.prompt).toContain("also summarize tests");
+    calls[4]!.finish("final answer");
+    expect((await retry.completion).codeState?.changedFiles).toEqual([]);
+    expect(() => svc.steerTurn(run.node.id,"too late")).toThrow();
+    const writable = await svc.startTurn(id,{parentId:run.node.id,prompt:"Implement"});
+    await vi.waitFor(() => expect(calls).toHaveLength(6));
+    expect(calls[5]!.slot).toBe("A");
+    expect(calls[5]!.context.tools?.map(t=>t.name)).toContain("write_file");
+    calls[5]!.finish("ready");
+    await writable.completion;
+  });
   it("publishes both finals together, reuses immutable calls on retry, supports every adoption and keeps sibling inputs", async () => {
     const { svc, id, start, calls, events } = await setup();
     const run = await start(),
       discussion = run.node.id;
+    expect(() => svc.steerTurn(discussion,"late edit")).toThrow();
     await vi.waitFor(() => expect(calls.length).toBe(2));
     expect(calls[0]!.context).toEqual(calls[1]!.context);
-    expect(calls[0]!.context.tools).toBeUndefined();
+    expect(calls[0]!.context.tools?.map(t => t.name).sort()).toEqual(["grep_files","list_files","read_file"]);
     calls[0]!.finish("first-alpha");
     await Promise.resolve();
     expect(calls).toHaveLength(2);
     calls[1]!.finish("first-beta");
     await vi.waitFor(() => expect(calls.length).toBe(4));
     for (const c of calls.slice(2)) {
+      expect(c.context.tools).toBeUndefined();
       expect(c.prompt).toContain("first-alpha");
       expect(c.prompt).toContain("first-beta");
     }
@@ -182,6 +265,102 @@ describe("frozen workbench turns", () => {
     }
     expect(svc.discussions.input(id, childIds[0]!).resultRefs[0]!.choice).toBe("B");
     expect(svc.discussions.input(id, childIds[3]!).resultRefs[0]!.resultRefs).toEqual([]);
+  }, 60000);
+  it("lets independent drafts search and read the frozen tree, including on retry after a live edit", async () => {
+    const { svc, id, calls, start } = await setup();
+    const rt = await svc.getTaskRuntime(id);
+    const project = svc.db.getProject(svc.db.getSession(id)!.projectId)!;
+    svc.updateZonePolicy(project.id, { ...project.zonePolicy, rules: [
+      ...project.zonePolicy.rules,
+      { id: "hide", source: "user", zone: "hidden", pattern: "src/main.cpp" },
+      { id: "scratch", source: "user", zone: "scratch", pattern: "tests/**" },
+    ] });
+    const run = await start();
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    const source = path.join(rt.realRootPath, "src/calculator.cpp");
+    writeFileSync(source, "external-live-edit");
+    calls[0]!.tool("list_files", { query: ".cpp" });
+    await vi.waitFor(() => expect(calls).toHaveLength(3));
+    const listed = JSON.stringify(calls[2]!.context.messages.at(-1));
+    expect(listed).toContain("src/calculator.cpp");
+    expect(listed).not.toContain("main.cpp");
+    expect(listed).not.toContain("test_calculator");
+    calls[2]!.tool("grep_files", { path: "src", query: "return a - b;" });
+    await vi.waitFor(() => expect(calls).toHaveLength(4));
+    expect(JSON.stringify(calls[3]!.context.messages.at(-1))).toContain("return a - b;");
+    calls[3]!.tool("read_file", { path: "src/main.cpp" });
+    await vi.waitFor(() => expect(calls).toHaveLength(5));
+    expect(calls[4]!.context.messages.at(-1)).toMatchObject({ isError: true });
+    calls[4]!.tool("exec_shell", { command: "echo denied" });
+    await vi.waitFor(() => expect(calls).toHaveLength(6));
+    expect(calls[5]!.context.messages.at(-1)).toMatchObject({ isError: true });
+    calls[5]!.finish("Draft A with sources.");
+    calls[1]!.finish("disconnected", true);
+    expect((await run.completion).status).toBe("failed");
+    const retry = await svc.retryDiscussion(id, run.node.id);
+    await vi.waitFor(() => expect(calls).toHaveLength(7));
+    expect(calls[6]!.context).toEqual(calls[1]!.context);
+    calls[6]!.tool("read_file", { path: "src/calculator.cpp", startLine: 1, endLine: 50 });
+    await vi.waitFor(() => expect(calls).toHaveLength(8));
+    const read = JSON.stringify(calls[7]!.context.messages.at(-1));
+    expect(read).toContain("return a - b;");
+    expect(read).not.toContain("external-live-edit");
+    calls[7]!.finish("Draft B with sources.");
+    await vi.waitFor(() => expect(calls).toHaveLength(10));
+    for (const call of calls.slice(8)) {
+      expect(call.context.tools).toBeUndefined();
+      expect(call.prompt).toContain("Draft A with sources.");
+      expect(call.prompt).toContain("Draft B with sources.");
+      call.finish("final");
+    }
+    expect((await retry.completion).status).toBe("completed");
+    expect(readFileSync(source,"utf8")).toBe("external-live-edit");
+  }, 60000);
+  it("retries legacy drafts with their original tool-free request", async () => {
+    const { svc, id, calls, start } = await setup();
+    const run = await start();
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    svc.abortTurn(run.node.id);
+    await run.completion;
+    const legacy = svc.discussions.input(id, run.node.id);
+    delete legacy.snapshot;
+    legacy.canonicalPrompt = "original tool-free context";
+    svc.db.db.prepare("UPDATE wb_inputs SET payload=? WHERE node_id=?").run(JSON.stringify(legacy), run.node.id);
+    const retry = await svc.retryDiscussion(id, run.node.id);
+    await vi.waitFor(() => expect(calls).toHaveLength(4));
+    for (const call of calls.slice(2)) {
+      expect(call.context.tools).toBeUndefined();
+      expect(call.prompt).toBe(legacy.canonicalPrompt);
+    }
+    svc.abortTurn(run.node.id);
+    await retry.completion;
+  }, 60000);
+  it("searches the entire eligible snapshot on the first call and paginates matches only", async () => {
+    const { svc, id } = await setup();
+    const git = (await svc.getTaskRuntime(id)).shadowGit;
+    const base = svc.db.getTurnNode(svc.db.getSession(id)!.activeNodeId!)!.codeState!.postTreeHash;
+    const ordinary = await git.storeBlob(Buffer.from("irrelevant\n"));
+    const match = await git.storeBlob(Buffer.from("prefix\nunique-[needle]\n"));
+    const oversized = await git.storeBlob(Buffer.from("unique-[needle]" + "x".repeat(2 * 1024 * 1024)));
+    const files: Record<string, string> = { "a-private.txt": match, "a-large.txt": oversized };
+    for (let i = 0; i < 1650; i++) files["before/" + i + ".txt"] = ordinary;
+    for (let i = 0; i < 16; i++) files["zzhit/" + i + ".txt"] = match;
+    const reader = new DiscussionFiles(git, {
+      version: 1, tree: await git.withBlobs(base, files),
+      policy: { version: 1, defaultZone: "readonly", rules: [{ id: "hidden", source: "user", pattern: "a-private.txt", zone: "hidden" }] },
+      overrides: [],
+    });
+    const signal = new AbortController().signal;
+    const first = JSON.parse(await reader.execute("grep_files", { query: "UNIQUE-[NEEDLE]" }, signal));
+    expect(first).toMatchObject({ matchedFiles: 16, nextOffset: 12 });
+    expect(first.matches).toHaveLength(12);
+    expect(first.matches.every((m: {path:string;line:number}) => m.path.startsWith("zzhit/") && m.line === 2)).toBe(true);
+    const next = JSON.parse(await reader.execute("grep_files", {query: "UNIQUE-[NEEDLE]", offset: 12}, signal));
+    expect(next.matches).toHaveLength(4);
+    expect(next.nextOffset).toBeNull();
+    expect(JSON.parse(await reader.execute("grep_files", {path:"zzhit/8.txt",query:"unique-[needle]"},signal))).toMatchObject({ matchedFiles:1 });
+    await expect(reader.execute("read_file", {path:"a-large.txt"}, signal)).rejects.toThrow("2 MiB");
+    await expect(reader.execute("read_file", {path:"../src/file"}, signal)).rejects.toThrow();
   }, 60000);
   it("stops without leaking late replies and recovers an uncertain call after restart", async () => {
     const { svc, id, start, calls } = await setup();
@@ -299,7 +478,7 @@ describe("frozen workbench turns", () => {
     expect(() =>
       freezeInput({ messages: [ctx.messages[0]!] }, "oversized", [], [], [rt, rt], true),
     ).toThrow("共同上下文");
-    const { svc, id, calls } = await setup(),
+    const { svc, id, calls, pair } = await setup(),
       parentId = svc.db.getSession(id)!.activeNodeId;
     await expect(
       svc.startTurn(id, {

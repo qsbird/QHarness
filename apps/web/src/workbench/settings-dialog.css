@@ -1,0 +1,43 @@
+.studio-dialog.settings-dialog {
+  width: min(800px, 100%);
+  height: min(660px, calc(100dvh - 36px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.settings-dialog > header,
+.settings-tabs {
+  flex-shrink: 0;
+}
+.settings-tabs {
+  display: flex;
+  gap: 20px;
+  padding: 0 22px;
+  border-bottom: 1px solid var(--line);
+}
+.qh-app .settings-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 3px 9px;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+}
+.qh-app .settings-tabs button[aria-selected="true"] {
+  color: var(--accent);
+  border-color: currentColor;
+  font-weight: 600;
+}
+.settings-pane {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 20px 22px;
+}
+@media (max-width: 619px) {
+  .settings-pane { padding: 16px; scrollbar-gutter: auto; }
+  .settings-tabs { padding: 0 16px; }
+}

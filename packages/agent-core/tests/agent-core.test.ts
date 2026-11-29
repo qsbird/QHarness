@@ -7,7 +7,7 @@ import {
   AssistantMessageEventStream,
   type Context,
 } from "@earendil-works/pi-ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TurnMessageRecord, TurnNode, ZonePolicy } from "@qharness/shared";
 import { LocalWindowsRuntime } from "@qharness/runtime-daemon";
 import {
@@ -59,6 +59,20 @@ describe("ContextAssembler & runQAgentTurn", () => {
     cpSync(fixtureDir, repoDir, { recursive: true });
     return new LocalWindowsRuntime(repoDir, { dataDir });
   }
+
+  it("pages large file listings and returns a cursor for the remaining entries", async () => {
+    const runtime = setupRuntime();
+    vi.spyOn(runtime, "listFlatFiles").mockResolvedValue(
+      Array.from({length: 202}, (_, index) => `src/file-${index}.cpp`),
+    );
+    const tools = createRuntimeTools(runtime, () => ({ policy: TEST_POLICY }));
+    const list = tools.find(tool => tool.declaration.name === "list_files")!;
+    const first = await list.execute({prefix: "src"});
+    expect(first.text).toContain("Next offset: 200");
+    expect(first.text).not.toContain("src/file-200.cpp");
+    expect((await list.execute({prefix: "src", offset: 200})).text)
+      .toBe("src/file-200.cpp\nsrc/file-201.cpp");
+  });
 
   it("folds stale read_file results in pure projection while keeping static prefix hash stable", async () => {
     const runtime = setupRuntime();
@@ -428,6 +442,7 @@ describe("ContextAssembler & runQAgentTurn", () => {
     expect(callNum).toBe(3); // 2 regular steps + 1 wrap-up step
     expect(executedToolIds).toEqual(["tc_step_1", "tc_step_2"]); // stray wrap-up tool was NOT executed
     expect(JSON.stringify(capturedContexts[2])).toContain("Tools are disabled for this final response");
+    expect(capturedContexts[2]!.tools).toEqual([]);
     expect(res.capsule.summary).toContain("Completed step 1 and step 2");
     expect(res.capsule.decisions.some((d) => d.includes("Reached configured maxSteps limit (2)"))).toBe(true);
 

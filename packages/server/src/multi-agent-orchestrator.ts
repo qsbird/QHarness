@@ -166,7 +166,11 @@ function resolveRoleAgents(
 ): AgentProfile[] {
   if (requestedIds && requestedIds.length > 0) {
     const byId = new Map(enabledAgents.map((a) => [a.id, a]));
-    return requestedIds.map((id) => byId.get(id)).filter((a): a is AgentProfile => Boolean(a));
+    return Array.from(new Set(requestedIds), id => {
+      const connection = byId.get(id);
+      if (!connection) throw new Error("本次选择的模型连接已停用或删除，请重新选择。");
+      return connection;
+    });
   }
   return enabledAgents.filter((a) => a.roles.includes(role));
 }
@@ -265,13 +269,13 @@ export class MultiAgentOrchestrator {
       : [];
 
     if (stages.includes("requirements") && analysts.length === 0) {
-      throw new Error("未找到已启用的需求分析 Agent（role=analyst），请在“多 Agent 池”中配置。");
+      throw new Error("请为本次需求分析选择已启用的模型连接。");
     }
     if (stages.includes("development") && developers.length === 0) {
-      throw new Error("未找到已启用的开发 Agent（role=developer），请在“多 Agent 池”中配置。");
+      throw new Error("请为本次独立实现选择已启用的模型连接。");
     }
     if (stages.includes("review") && reviewers.length === 0) {
-      throw new Error("未找到已启用的代码审查 Agent（role=reviewer），请在“多 Agent 池”中配置。");
+      throw new Error("请为本次代码评审选择已启用的模型连接。");
     }
 
     const arbiter =
@@ -460,9 +464,6 @@ export class MultiAgentOrchestrator {
       true,
     );
 
-    if (devProfile.systemPromptSuffix) {
-      context.systemPrompt = `${context.systemPrompt ?? ""}\n\n[Agent 角色职责]: ${devProfile.systemPromptSuffix}`;
-    }
 
     const candNode: TurnNode = {
       id: nodeId,
@@ -854,7 +855,7 @@ export class MultiAgentOrchestrator {
           });
 
           const reviewPrompt = [
-            `你是独立代码审查官：${rev.name}。${rev.systemPromptSuffix ?? ""}`,
+            `对这个候选实现进行独立代码评审。`,
             "请盲审以下候选提交（你看不到其他审查官的评分，请独立做出客观判断；可使用只读工具 read_file / grep_files 核查上下文）。",
             "最终请输出单个严格合法 JSON 对象（可使用 ```json 代码块），结构：",
             "{",
@@ -882,7 +883,6 @@ export class MultiAgentOrchestrator {
             .join("\n");
 
           const revContext = structuredClone(baseAssembled.context);
-          revContext.systemPrompt = `${revContext.systemPrompt ?? ""}\n\n[Review 视角约束]: ${rev.systemPromptSuffix ?? ""}`;
           revContext.messages[revContext.messages.length - 1] = {
             role: "user",
             content: reviewPrompt,
@@ -1085,7 +1085,7 @@ export class MultiAgentOrchestrator {
             });
 
             const analystPrompt = [
-              `你的角色是：${agent.name}。${agent.systemPromptSuffix ?? ""}`,
+              `独立分析本次任务的需求。`,
               "请使用只读工具核查工程结构后，独立盲审以下需求（看不到其他分析师结论），并输出单个严格合法 JSON 对象（可使用 ```json 代码块）：",
               "{",
               '  "summary": "需求与架构分析总结",',
@@ -1102,7 +1102,6 @@ export class MultiAgentOrchestrator {
             ].join("\n");
 
             const agentContext = structuredClone(baseContext);
-            agentContext.systemPrompt = `${agentContext.systemPrompt ?? ""}\n\n[分析师职责]: ${agent.systemPromptSuffix ?? ""}`;
             agentContext.messages[agentContext.messages.length - 1] = {
               role: "user",
               content: analystPrompt,

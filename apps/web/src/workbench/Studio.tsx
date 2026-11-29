@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { CandidateWorkbench } from "./CandidateWorkbench";
 import {
   ArrowRight,
@@ -31,12 +31,16 @@ import {
 } from "lucide-react";
 import { ConversationTree } from "./ConversationTree";
 import { ConversationTurn, Mark } from "./ConversationTurn";
-import { Composer, freshDraft,modelPair, type Draft } from "./Composer";
+import { Composer, codexEffortsFor, freshDraft, modelPair, type Draft, type ComposerCommand } from "./Composer";
 import { useLiveTurn, resolveAnchor,anchorForDraft } from "./live-turn";
 import { LiveTurnPanel,PriorTurnPanel } from "./LiveTurnPanel";
 import { Dialog, MergeDialog, NewTaskDialog, StageDialog } from "./Dialogs";
 import { useConnectedSession, sessionUrl } from "./connected";
 import { WorkspacePicker } from "./WorkspacePicker";
+import { WorkspaceEntry, enterWorkspace } from "./WorkspaceEntry";
+import { SettingsDialog } from "./SettingsDialog";
+import type { DiscussionView, ProjectRecord, TurnReference } from "@qharness/shared";
+import { documentKey, mergeDocumentRefs, pendingDocumentPaths } from "./document-paths";
 import { PermissionRequests } from "./PermissionControls";
 import { Transcript,ToolLog } from "./Transcript";
 import { api, req } from "../api";
@@ -65,7 +69,8 @@ import "./workbench.css";
 import { BaselineMenuItem, LiveOperations, RecoverBaseline } from "./LiveOperations";
 
 type Sheet =
-  | { type: "new" | "stages" | "tasks" | "project" }
+  | { type: "new" | "stages" | "tasks" | "project" | "reply" }
+  | { type: "settings"; project?: ProjectRecord; tab?: "models" }
   | { type: "merge"; from: string; into: string }
   | { type: "target" | "undo" | "checkout" | "apply" | "baseline"; id: string }
   | null;
@@ -106,17 +111,7 @@ export function Studio() {
       }).catch(() => {});
     }
   }, [id, projectId]);
-  useEffect(() => {
-    if (id || demo) return;
-    let active = true;
-    void api.listProjects().then(({projects}) => {
-      const saved = readLocal<string | null>("qharness.last-project", null);
-      const project = projects.find(p => p.id === saved && p.activeSessionId)
-        ?? projects.find(p => p.activeSessionId);
-      if (active && project?.activeSessionId) location.replace(sessionUrl(project.activeSessionId));
-    }).catch(() => {});
-    return () => { active = false; };
-  }, [id, demo]);
+  if (!id && !demo) return <WorkspaceEntry/>;
   if (id && !connected.task)
     return (
       <div className="qh-app load-app">
@@ -131,9 +126,7 @@ export function Studio() {
               </button>
             </>
           )}
-          <a className="quiet-link" href="?demo=1">
-            返回示例工作台
-          </a>
+          {connected.error && <a className="quiet-link" href="?choose=1">选择其他工程任务</a>}
         </div>
       </div>
     );
@@ -145,12 +138,20 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
   const [theme, setTheme] = useState<"light" | "dark">(() => readLocal(themeKey, "light"));
   const [peek, setPeek] = useState<string | null>(() => new URLSearchParams(location.search).get("turn")),
     [tab, setTab] = useState<"chat" | "diff">("chat");
-  const [sheet, setSheet] = useState<Sheet>(null),
+  const [sheet, setSheet] = useState<Sheet>(() => {
+    const params = new URLSearchParams(location.search);
+    return params.get("view") === "tools"
+      ? { type: "settings", tab: params.get("tab") === "models" ? "models" : undefined }
+      : null;
+  }),
     [menu, setMenu] = useState<NodeMenu | null>(null);
   const [mobileTree, setMobileTree] = useState(false),
     [collapsed, setCollapsed] = useState(false),
-    [history, setHistory] = useState(false);
+    [history, setHistory] = useState(!!connected);
+  const [locatedAnchor, setLocatedAnchor] = useState<Anchor | null>(null);
+  const candidateRef = useRef<{openFrom:(id:string)=>void}>(null);
   const [notice, setNotice] = useState("");
+  const [steering, setSteering] = useState(false);
   const [checkingOut, setCheckingOut] = useState(false);
   const [sideWidth, setSideWidth] = useState<number | null>(() => readLocal("qharness.tree-width", null));
   function resizeSidebar(width: number) {
@@ -160,12 +161,44 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
   }
   const field = useRef<HTMLTextAreaElement>(null),
     scroller = useRef<HTMLDivElement>(null);
+  const currentTurn = useRef<HTMLDivElement>(null);
+  const positionAtTurn = useCallback(() => {
+    if (currentTurn.current && scroller.current) {
+      const y = currentTurn.current.getBoundingClientRect().top - scroller.current.getBoundingClientRect().top;
+      scroller.current.scrollTop += y - 12;
+    }
+  }, []);
   const task = connected?.task ?? lib.tasks.find((t) => t.id === lib.current)!,
     selected = peek && task.turns.some((n) => n.id === peek) ? peek : task.head;
   const node = task.turns.find((n) => n.id === selected),
     preview = selected !== task.head;
   const key = task.id + "/" + (selected ?? "root"),
-    draft = drafts[key] ?? freshDraft();
+    storedModel = connected?.data?.session.preferredAgentId,
+    savedReply = storedModel === undefined ? readLocal<string | null>("qharness.reply-model." + task.id, null) : storedModel ?? "",
+    preferred = savedReply === "" && connected?.defaultReady ? "" :
+      connected?.agents.find(a => a.id === savedReply)?.id ?? connected?.agents[0]?.id,
+    draft = {...freshDraft(), ...drafts[key]};
+  draft.agentId = preferred || undefined;
+  draft.readOnly ??= readLocal("qharness.readonly." + task.id, task.preset.id === "explore");
+  useEffect(() => {
+    if (!connected?.id) return;
+    const url = new URL(location.href);
+    const token = url.searchParams.get("draft");
+    if (!token) return;
+    const storageKey = "qh.transfer." + token;
+    const text = sessionStorage.getItem(storageKey);
+    if (text) {
+      setDrafts(all => {
+        const current = all[key] ?? freshDraft();
+        return {...all, [key]:{...current, text:[current.text, text].filter(Boolean).join("\n\n")}};
+      });
+      sessionStorage.removeItem(storageKey);
+    }
+    url.searchParams.delete("draft");
+    window.history.replaceState(window.history.state, "", url);
+  }, [connected?.id, key]);
+  const efforts = codexEffortsFor(connected?.agents.find(agent => agent.id === draft.agentId), connected?.codexModels ?? []);
+  const reasoningEffort = draft.reasoningEffort && efforts.includes(draft.reasoningEffort) ? draft.reasoningEffort : undefined;
   const path = chain(task.turns, selected),
     past = path.slice(0, -1);
   const stageLabel = task.preset.id==="unset"?"未设置工作流":task.preset.stages[task.stage] ?? "已完成",
@@ -222,9 +255,9 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
     document.title = task.title + " · QHarness";
   }, [task.title]);
   useEffect(() => {
-    setHistory(false);
-    scroller.current?.scrollTo({ top: 0 });
-  }, [selected, task.id, tab]);
+    if (tab === "chat") positionAtTurn();
+    else scroller.current?.scrollTo({ top: 0 });
+  }, [selected, task.id, tab, positionAtTurn]);
   useEffect(() => {
     if (!notice) return;
     const id = window.setTimeout(() => setNotice(""), 4200);
@@ -290,10 +323,67 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
     setLib((l) => ({ ...l, tasks: l.tasks.map((t) => (t.id === task.id ? f(t) : t)) }));
   }
   function setDraft(values: Partial<Draft>, at = key) {
+    if (connected && "agentId" in values) {
+      const chosen = values.agentId || null;
+      void connected.selectModel(chosen).then(() => saveLocal("qharness.reply-model." + task.id, chosen ?? ""))
+        .catch(e => setNotice("模型选择未保存：" + e.message));
+    }
+    if (typeof values.readOnly === "boolean") saveLocal("qharness.readonly." + task.id, values.readOnly);
     setDrafts((d) => ({ ...d, [at]: { ...(d[at] ?? freshDraft()), ...values } }));
+  }
+  function enterDevelopment() {
+    try { enterWorkspace(draft.text); }
+    catch { setNotice("无法转存当前草稿，请复制内容后从工程选择器打开任务。"); }
+  }
+  function addDocuments(refs: TurnReference[]) {
+    setDrafts(all => {
+      const current = all[key] ?? freshDraft();
+      const names = new Set(refs.flatMap(ref => ref.kind === "text" ? [documentKey(ref.name)] : []));
+      return {...all, [key]:{...current, references:mergeDocumentRefs(current.references ?? [], refs),
+        pathsAsText:current.pathsAsText?.filter(path => !names.has(documentKey(path)))}};
+    });
+  }
+  function discussAgain(source: StudioTurn, participants: DiscussionView["participants"]) {
+    const at = task.id + "/" + (task.head ?? "root");
+    setDrafts(all => {
+      const current = all[at] ?? freshDraft();
+      const previous = current.text.trim();
+      const alreadyIncluded = previous === source.userPrompt || previous.endsWith("\n\n" + source.userPrompt);
+      const text = !previous ? source.userPrompt : alreadyIncluded ? current.text : current.text + "\n\n" + source.userPrompt;
+      return {...all, [at]:{...current, text, dual:true, mode:"chat", pathsAsText:[],
+        agentAId:participants.A.agentId, agentBId:participants.B.agentId,
+        skipChoice:source.id === task.head || current.skipChoice}};
+    });
+    inspect(null);
+    requestAnimationFrame(() => field.current?.focus());
+  }
+  function runCommand(command: ComposerCommand) {
+    setDraft({text:""});
+    if (command === "discuss") setDraft({dual:true,mode:"chat"});
+    if (command === "diff") setTab("diff");
+    if (command === "fork" && selected) setDraft({branch:"分支 " + (task.turns.length + 1)});
+    if (command === "review" && selected) review(selected);
+    if (command === "model") {
+      if (connected) setSheet(connected.agents.length || connected.defaultReady ? {type:"reply"} : {type:"settings",tab:"models"});
+      else enterWorkspace("");
+    }
+  }
+  async function steer() {
+    const running = connected?.running;
+    const text = draft.text.trim();
+    if (!connected?.data?.canSteer || !running || !text || steering || draft.references?.length) return;
+    setSteering(true);
+    try {
+      const {queued} = await api.steerTurn(task.id, running.id, text);
+      if (!queued) throw new Error("该轮已结束，草稿已保留");
+      setDrafts(all => all[key]?.text === draft.text ? {...all,[key]:{...all[key],text:""}} : all);
+      setNotice("当前轮已接收补充，模型将在下一步读取。");
+    } catch (e) { setNotice(e instanceof Error ? e.message : String(e)); }
+    finally { setSteering(false); }
   }
   function inspect(id: string | null, keepDrawer = false) {
     setPeek(id);
+    setLocatedAnchor(null);
     setTab("chat");
     setMenu(null);
     if (!keepDrawer) setMobileTree(false);
@@ -327,20 +417,34 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
     field.current?.focus({ preventScroll: true });
   }
   function send() {
-    if (preview || blocked) return;
+    if (preview || blocked || connected?.savingModel) return;
     const raw = draft.text.trim(),
       command = /^\/discuss(?:\s+|$)/i.test(raw);
     if (connected?.id) {
       const prompt=command?raw.replace(/^\/discuss\s*/i,""):raw;
       if(!prompt){if(command)setDraft({text:"",dual:true,mode:"chat"});return;}
       const mode=command||draft.dual?"discuss":draft.mode==="edit"?"edit_proposal":"agent";
+      if (pendingDocumentPaths(prompt, draft.references, draft.pathsAsText).length) {
+        setNotice("请先确认是否将本机文档正文加入本轮。");
+        return;
+      }
+      if (mode !== "discuss" && (draft.readOnly || draft.anchor) && connected.agents.find(a=>a.id===draft.agentId)?.provider==="agy-acp") {
+        setNotice("此 CLI 连接仅支持开发模式，请切换模型或工作模式。");
+        return;
+      }
+      if (mode !== "discuss" && !draft.agentId && !connected.defaultReady) {
+        setSheet({type:"settings",tab:"models"});
+        return;
+      }
       const {agentAId,agentBId}=modelPair(draft,connected.agents);
       if(mode==="discuss"&&(!agentAId||!agentBId)){setDraft({dual:true});setNotice("请先配置两个可用于讨论的模型连接。");return;}
       const sessionId=connected.id;
       const anchorRef=draft.anchor?resolveAnchor(sessionId,draft.anchor):Promise.resolve(undefined);
-      void anchorRef.then(anchor=>connected.send(selected,prompt,draft.agentId,
+      void anchorRef.then(anchor=>connected.send(selected,prompt,mode==="discuss"?undefined:(draft.agentId ?? null),
           draft.branch || (anchor && node?.label!=="局部讨论"&&node?.label!=="评审"?"局部讨论":undefined),
           {mode,anchor,revisesProposalId:mode==="edit_proposal"?draft.revisesProposalId:undefined,discussion:mode==="discuss"?{agentAId,agentBId}:undefined,
+           reasoningEffort:mode==="discuss"?undefined:reasoningEffort,
+           readOnly:mode==="agent" && !!draft.readOnly, references:draft.references,
            expectedChoiceRevisions:actual.discussion&&selected?{[selected]:actual.discussion.choiceRevision}:undefined,
            choiceOverrides:draft.overrideChoice!==undefined&&selected?{[selected]:draft.overrideChoice}:undefined}))
         .then((sent) => {
@@ -373,7 +477,7 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
         : undefined);
     const common = {
       userPrompt: prompt,
-      agentName: "示例模型 " + draft.model,
+      agentName: "本地演示",
       anchor: draft.anchor ?? undefined,
     };
     if (dual) {
@@ -435,7 +539,7 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
         return;
       }
       const anchor=draft.anchor&&connected.id?resolveAnchor(connected.id,draft.anchor):Promise.resolve(undefined);
-      void anchor.then(a=>connected.send(id,"评审本轮改动，指出具体问题及理由。",draft.agentId,"评审支线",{mode:"review",reviewNodeId:id,anchor:a}))
+      void anchor.then(a=>connected.send(id,"评审本轮改动，指出具体问题及理由。",draft.agentId,"评审支线",{mode:"review",reviewNodeId:id,anchor:a,reasoningEffort}))
         .then((sent) => {
           if (sent) inspect(null);
         })
@@ -567,12 +671,15 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
         turn={n}
         anchor={draft.anchor}
         changesOnly={changesOnly}
-        livePanel={connected && (selected!==n.id?<PriorTurnPanel node={n} session={task.id}/>:<LiveTurnPanel key={n.id} node={n} data={actual} editable={!preview&&!successors&&!connected.sending}
+        locationAnchor={locatedAnchor?.nodeId === n.id ? locatedAnchor : null}
+        onLocateAnchor={a => {inspect(a.nodeId);setLocatedAnchor(a);setTab("diff");}}
+        onWriteback={connected && n.status === "completed" ? () => setSheet({type:"apply",id:n.id}) : undefined}
+        livePanel={connected && (selected!==n.id?<PriorTurnPanel node={n} session={task.id} onDiscussAgain={p=>discussAgain(n,p)}/>:<LiveTurnPanel key={n.id} node={n} data={actual} editable={!preview&&!successors&&!connected.sending}
           allowOverride={!preview&&successors} override={draft.overrideChoice} onOverride={choice=>setDraft({overrideChoice:choice})}
           onChoose={c=>act(()=>actual.choose(c))} onSkip={()=>{setDraft({skipChoice:true});requestAnimationFrame(()=>field.current?.focus());}}
           onAdjust={()=>act(async()=>{const ref=n.contextManifest.turn?.anchor;if(!ref)return;
             setDraft({adjusting:true,revisesProposalId:actual.proposal?.operationId,mode:"edit",dual:false,anchor:await anchorForDraft(task.id,ref)});requestAnimationFrame(()=>field.current?.focus());})}
-          onStop={()=>act(()=>connected.stop())} onRetry={()=>act(()=>actual.retry())} onApply={accept=>act(async()=>{await actual.proposalAction(accept);await connected.inspect(n.id,()=>false);})}/>)}
+          onStop={()=>act(()=>connected.stop())} onRetry={()=>act(()=>actual.retry())} onDiscussAgain={p=>discussAgain(n,p)} onApply={accept=>act(async()=>{await actual.proposalAction(accept);await connected.inspect(n.id,()=>false);})}/>)}
         onAnchor={pick}
         onInspect={inspect}
         onReview={() => review(n.id)}
@@ -583,6 +690,15 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
         onProposal={proposal}
       />
     );
+  }
+  function closeSettings() {
+    const url = new URL(location.href);
+    if (url.searchParams.get("view") === "tools") {
+      url.searchParams.delete("view");
+      url.searchParams.delete("tab");
+      window.history.replaceState(window.history.state, "", url);
+    }
+    setSheet(null);
   }
   const menuNode = menu ? task.turns.find((n) => n.id === menu.id) : null;
   return (
@@ -629,7 +745,7 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
         <div className="side-actions">
           <button className="new-task" onClick={() => setSheet({ type: "new" })}>
             <Plus size={17} />
-            新建任务
+            {connected ? "新建任务" : "新建示例任务"}
           </button>
           <button className="task-picker" onClick={() => setSheet({ type: "tasks" })}>
             <MessagesSquare size={16} />
@@ -678,11 +794,11 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
               </span>
             </span>
           </button>
-          <a className="tools-link" href="?view=tools">
+          <button className="tools-link" onClick={() => setSheet({ type: "settings" })}>
             <Settings2 size={16} />
             工程与模型
-            <ArrowUpRight size={13} />
-          </a>
+            <ChevronRight size={13} />
+          </button>
         </div>
       </aside>
       <main className="main-pane" inert={!!sheet || mobileTree}>
@@ -730,7 +846,7 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
                 {stageLabel}
                 <ChevronDown size={11} />
               </button>
-              {connected?.data && <CandidateWorkbench sessionId={task.id} head={task.head}
+              {connected?.data && <CandidateWorkbench launcherRef={candidateRef} sessionId={task.id} head={task.head}
                 revision={connected.data.session.revision} selected={selected} nodes={task.turns}
                 agents={connected.agents} onInspect={inspect}/>}
             </div>
@@ -789,7 +905,7 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
                     <i />
                   </div>
                 )}
-                {tab==="chat" && history && connected && <Transcript task={task} head={node.id} onInspect={inspect}/>}
+                {tab==="chat" && history && connected && <Transcript task={task} head={node.id} onInspect={inspect} onReady={positionAtTurn}/>}
                 {tab === "chat" && history && !connected && (
                   <div className="past-turns">
                     {past.map((n) => (
@@ -805,7 +921,10 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
                     ))}
                   </div>
                 )}
-                {turnView(node, tab === "diff")}
+                {tab === "chat" && node.status === "running" && connected?.activity?.nodeId === node.id && (
+                  <p className="inline-status" role="status">{connected.activity.label}</p>
+                )}
+                <div ref={currentTurn}>{turnView(node, tab === "diff")}</div>
                 {tab==="chat"&&connected&&<ToolLog messages={connected.messages(node.id)}/>}
               </>
             )}
@@ -814,6 +933,7 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
         {connected?.data&&<div className="inner"><PermissionRequests key={task.id} sessionId={task.id} cursor={connected.data.eventSeq} inspect={inspect}/></div>}
         <div className="composer-wrap inner">
           <Composer
+            key={key}
             task={task}
             selected={selected}
             draft={draft}
@@ -821,13 +941,23 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
             blocked={blocked}
             field={field}
             update={setDraft}
+            onDocuments={addDocuments}
             send={send}
             onReturn={() => inspect(null)}
             onCheckout={() => selected && checkout(selected)}
+            onSettings={() => setSheet({ type: "settings", tab: "models" })}
+            onEnterDevelopment={enterDevelopment}
+            onCommand={runCommand}
             live={
               connected
                 ? {
                     agents: connected.agents,
+                    projectId: connected.data!.project.id,
+                    modelStatus: connected.modelStatus, savingModel: connected.savingModel,
+                    canSteer: !!connected.data?.canSteer, steering, steer:()=>void steer(),
+                    codexModels: connected.codexModels,
+                    defaultModel: connected.defaultModel,
+                    defaultReady: connected.defaultReady,
                     running: !!connected.running,
                     stop: () => void connected.stop().catch((e) => setNotice(e.message)),
                   }
@@ -899,7 +1029,9 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
                 <Undo2 />
                 撤销本轮改动…
               </button>
-            {connected && <><button onClick={()=>{setSheet({type:"apply",id:menu.id});setMenu(null);}}><Check/>应用到工程…</button>
+            {connected && <><button disabled={menuNode.status!=="completed" || !!connected.running} onClick={()=>{
+              candidateRef.current?.openFrom(menu.id);setMenu(null);
+            }}><GitFork/>从此轮独立实现</button><button onClick={()=>{setSheet({type:"apply",id:menu.id});setMenu(null);}}><Check/>应用到工程…</button>
               <BaselineMenuItem sessionId={task.id} open={()=>{setSheet({type:"baseline",id:menu.id});setMenu(null);}}/></>}
           </div>
         </>
@@ -957,6 +1089,28 @@ function Workbench({ connected }: { connected?: ReturnType<typeof useConnectedSe
           sessionId={connected?.id}
           close={() => setSheet(null)}
           onNew={() => setSheet({ type: "new" })}
+          onSettings={project => setSheet({ type: "settings", project })}
+        />
+      )}
+      {sheet?.type === "reply" && connected && <Dialog title="选择回复模型" close={()=>setSheet(null)}>
+        <div className="dialog-body pick-list">
+          {connected.agents.map(a => <button key={a.id} disabled={connected.savingModel} onClick={()=>{
+            setDraft({agentId:a.id,reasoningEffort:undefined});setSheet(null);
+          }}><span><strong>{a.modelId}</strong><small>{a.provider}{a.name!==a.modelId ? " · "+a.name : ""}</small></span>{a.id===draft.agentId && <Check size={15}/>}</button>)}
+          {connected.defaultReady && <button onClick={()=>{setDraft({agentId:undefined,reasoningEffort:undefined});setSheet(null);}}>{connected.defaultModel}（默认）</button>}
+          <button onClick={()=>setSheet({type:"settings",tab:"models"})}><Settings2 size={14}/>管理模型连接</button>
+        </div>
+      </Dialog>}
+      {sheet?.type === "settings" && (
+        <SettingsDialog
+          initialSection={sheet.tab}
+          project={sheet.project ?? connected?.data?.project}
+          onModelsChanged={() => { void connected?.refreshAgents().catch(e => setNotice(e.message)); }}
+          onOpenTask={id => {
+            if (id !== connected?.id) location.assign(sessionUrl(id));
+            else closeSettings();
+          }}
+          close={closeSettings}
         />
       )}
       {sheet?.type === "checkout" && connected && (

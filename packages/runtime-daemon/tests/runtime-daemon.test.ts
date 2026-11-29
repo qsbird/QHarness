@@ -2,12 +2,28 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeF
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ZonePolicy } from "@qharness/shared";
-import { LocalWindowsRuntime, ZoneAccessError } from "../src/index.js";
+import { getDefaultQHarnessDataDir, LocalWindowsRuntime, ZoneAccessError } from "../src/index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixtureDir = path.resolve(__dirname, "../../../fixtures/sample-cpp-cmake");
+
+it.skipIf(process.platform !== "win32")("uses checkout data when Codex redirects local app data", () => {
+  const local = path.join(path.parse(__dirname).root, "local-app-data");
+  vi.stubEnv("QHARNESS_DATA_DIR", undefined);
+  try {
+    vi.stubEnv("LOCALAPPDATA", local);
+    expect(getDefaultQHarnessDataDir()).toBe(path.join(local, "QHarness", "data"));
+    vi.stubEnv("LOCALAPPDATA", path.join(local, "AC", "#!sandbox.{01234567-89ab-cdef-0123-456789abcdef}"));
+    expect(getDefaultQHarnessDataDir()).toBe(path.resolve(__dirname, "../../../.qharness-data"));
+    const override = path.join(local, "explicit-data");
+    vi.stubEnv("QHARNESS_DATA_DIR", override);
+    expect(getDefaultQHarnessDataDir()).toBe(override);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 const TEST_POLICY: ZonePolicy = {
   version: 1,

@@ -194,6 +194,7 @@ export function LiveOperations({
           <span>→</span>
           <strong>{kind === "apply_to_project" ? projectPath : targetLabel}</strong>
         </div>
+        {kind === "apply_to_project" && <p>以下是从任务基线到所选轮次的累计改动。确认后将写入上方工程目录。</p>}
         {kind === "merge" && (
           <div className="preset-list merge-options">
             <button disabled={busy} className={!code ? "selected" : ""} onClick={() => setCode(false)}>

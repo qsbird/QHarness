@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AgentProfile, FileDiffEntry, TurnMessageRecord, TurnNode } from "@qharness/shared";
+import type { AgentProfile, CodexModelOption, FileDiffEntry, TurnActivity, TurnMessageRecord, TurnNode } from "@qharness/shared";
 import { api, req } from "../api";
 import type { WorkflowPreset, SessionRecord, WsServerEvent } from "@qharness/shared";
 import { type Preset, type StudioTurn, type Task } from "./model";
@@ -30,10 +30,43 @@ function assistantText(messages: TurnMessageRecord[]) {
     .filter(Boolean)
     .join("\n\n");
 }
+function activityLabel(activity: TurnActivity) {
+  if (activity.type === "step_started") {
+    return activity.maxSteps > 0 && activity.step > activity.maxSteps
+      ? "正在整理最终答复…"
+      : `第 ${activity.step} 步 · 正在等待模型回复…`;
+  }
+  if (activity.type === "tool_start") return `正在运行工具 ${activity.toolName}…`;
+  return `工具 ${activity.toolName} ${activity.isError ? "执行失败" : "已完成"} · 等待模型继续`;
+}
 export function useConnectedSession(id: string | null) {
   const [data, setData] = useState<SessionData | null>(null),
     [error, setError] = useState("");
   const [agents, setAgents] = useState<AgentProfile[]>([]);
+  const [modelStatus, setModelStatus] = useState<"loading" | "ready" | "failed">("loading");
+  const [savingModel, setSavingModel] = useState(false);
+  const [codexModels, setCodexModels] = useState<CodexModelOption[]>([]);
+  const [defaults, setDefaults] = useState({ modelId: "DeepSeek", hasApiKey: false });
+  const agentRequest = useRef(0);
+  const refreshAgents = useCallback(async () => {
+    const request = ++agentRequest.current;
+    const [{agents}, settings] = await Promise.all([api.listAgents(), api.getSettings()]).catch(error => {
+      if (request === agentRequest.current) setModelStatus("failed");
+      throw error;
+    });
+    if (request !== agentRequest.current) return;
+    setDefaults({ modelId: settings.modelId, hasApiKey: !!settings.hasApiKey });
+    const enabled = agents.filter(agent => agent.enabled && (agent.hasApiKey || agent.provider === "openai-compatible"));
+    setAgents(enabled);
+    setModelStatus("ready");
+    if (enabled.some(agent => agent.provider === "openai-codex")) {
+      void api.getCodexModels().then(result => {
+        if (request === agentRequest.current) setCodexModels([...result.models, ...result.legacyModels]);
+      }).catch(() => {});
+    } else {
+      setCodexModels([]);
+    }
+  }, []);
   const [templates,setTemplates]=useState<Preset[]>([]);
   const cursor=useRef(0);
   const projectId=data?.project.id;
@@ -90,12 +123,7 @@ export function useConnectedSession(id: string | null) {
   useEffect(() => {
     if (!id) return;
     let active = true;
-    void api
-      .listAgents()
-      .then((r) => {
-        if (active) setAgents(r.agents.filter((a) => a.enabled));
-      })
-      .catch(() => {});
+    void refreshAgents().catch(() => {});
     let ws:WebSocket|undefined,retry=0,sync=0;
     const scheduleRefresh=()=>{clearTimeout(sync);sync=window.setTimeout(()=>{if(active)void refresh().catch(e=>setError(e.message));},40);};
     const receive = (e:WsServerEvent & {eventSeq?:number}) => {
@@ -112,6 +140,8 @@ export function useConnectedSession(id: string | null) {
       else if(e.type==="workspace_updated"||e.type==="discussion_updated"||e.type==="multi_agent_progress")scheduleRefresh();
       else if (e.type === "assistant_delta")
         setStreams((s) => ({ ...s, [e.nodeId]: (s[e.nodeId] ?? "") + e.delta }));
+      else if (e.type === "step_started" || e.type === "tool_start" || e.type === "tool_end")
+        setData(current => current && { ...current, activity: e });
     };
     const subscribe=()=>{
       if(!active)return;
@@ -131,11 +161,12 @@ export function useConnectedSession(id: string | null) {
     window.addEventListener("focus", onFocus);
     return () => {
       active = false;
+      agentRequest.current++;
       epoch.current++;
       clearTimeout(retry);clearTimeout(sync);ws?.close();
       window.removeEventListener("focus", onFocus);
     };
-  }, [id, refresh, updateNode]);
+  }, [id, refresh, refreshAgents, updateNode]);
   const running = data?.nodes.find((n) => n.status === "running");
   useEffect(() => {
     if (!running) return;
@@ -156,7 +187,17 @@ export function useConnectedSession(id: string | null) {
     },
     [id],
   );
-  async function send(parentId: string | null, prompt: string, agentId?: string, branchName?: string,extra:Partial<import("@qharness/shared").RunTurnInput> & {requestId?:string}={}) {
+  async function selectModel(agentId: string | null) {
+    if (!id || savingModel) return;
+    setSavingModel(true);
+    try {
+      const {session} = await req<{session:SessionRecord}>("/api/sessions/" + id + "/reply-model", {
+        method:"PUT", body:JSON.stringify({agentId}),
+      });
+      setData(d => d && {...d, session:{...d.session, preferredAgentId:session.preferredAgentId}});
+    } finally { setSavingModel(false); }
+  }
+  async function send(parentId: string | null, prompt: string, agentId?: string | null, branchName?: string,extra:Partial<import("@qharness/shared").RunTurnInput> & {requestId?:string}={}) {
     if (!id || sendingRef.current || running) return false;
     sendingRef.current = true;
     setSending(true);
@@ -212,7 +253,7 @@ export function useConnectedSession(id: string | null) {
             (n.status === "running" ? stream : detail?.body || stream) ||
             n.errorMessage ||
             n.capsule?.summary ||
-            (n.status === "running" ? "正在生成回复…" : undefined);
+            (n.status === "running" && data.activity?.nodeId !== n.id ? "正在生成回复…" : undefined);
           const meta=n.contextManifest.turn,a=meta?.anchor;
           const operation=n.capsule?.operation;
           const labels={merge:"合并",undo:"撤销",edit_proposal:"小改",adopt_candidate:"采纳候选",apply_to_project:"应用到工程"};
@@ -226,7 +267,11 @@ export function useConnectedSession(id: string | null) {
     id,
     data,
     task,
-    agents,
+    agents, modelStatus, selectModel, savingModel,
+    codexModels,
+    activity: data?.activity && { nodeId: data.activity.nodeId, label: activityLabel(data.activity) },
+    refreshAgents,
+    defaultModel: defaults.modelId, defaultReady: defaults.hasApiKey,
     error,
     running,
     sending,

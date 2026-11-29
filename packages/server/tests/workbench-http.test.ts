@@ -35,6 +35,17 @@ it("keeps workflow versions, request receipts, active tasks and replay cursors c
   expect((await request(projectBase+"/presets","POST",{preset:template,expectedVersion:0})).status).toBe(201);
   const {session} = await command("task","new","测试工作流","--preset","custom");
   const base = "sessions/"+session.id+"/";
+  const connection = app.service.createAgent({
+    name:"Local test", modelId:"fixture-chat", provider:"openai-compatible", baseUrl:"http://localhost",
+    enabled:true, thinkingEnabled:false,
+  });
+  expect((await command("resume",session.id)).session.id).toBe(session.id);
+  expect((await command("model","current")).model).toBe("fixture-chat");
+  expect((await command("model","use","fixture-chat")).agentId).toBe(connection.id);
+  expect((await request(base+"tree")).body.session.preferredAgentId).toBe(connection.id);
+  expect((await request(base+"reply-model","PUT",{agentId:"missing"})).status).toBe(400);
+  expect((await request(base+"reply-model","PUT",{agentId:null})).body.session.preferredAgentId).toBe(null);
+  expect((await command("model","current")).agentId).toBe(null);
   const before = (await request(base+"tree")).body;
   expect(before.session.workflow.preset.version).toBe(1);
   expect(before.nodes[0].stageAtStart).toBe("read");
@@ -44,6 +55,11 @@ it("keeps workflow versions, request receipts, active tasks and replay cursors c
   expect(newer.session.workflow.preset.guide).toBe(nextTemplate.guide);
   await request(projectBase+"/active-session","PUT",{sessionId:session.id});
   expect((await command("tree")).session.id).toBe(session.id);
+  const summaries = await request(projectBase + "/task-summaries");
+  expect(summaries.status).toBe(200);
+  expect(summaries.body.sessions[0]).toMatchObject({
+    id: session.id, title: session.title, status: "idle", statusNodeId: before.session.activeNodeId,
+  });
   const mutation = {action:"skip",expectedSessionRevision:before.session.revision,requestId:"stage-once"};
   const first = await Promise.all([request(base+"workflow","PATCH",mutation),request(base+"workflow","PATCH",mutation)]);
   expect(first[0]).toEqual(first[1]);
@@ -64,4 +80,15 @@ it("keeps workflow versions, request receipts, active tasks and replay cursors c
   await command("stage","complete");
   await vi.waitFor(() => expect(received.at(-1)).toBe(app.service.workbench.cursor(session.id)));
   expect((await request("sessions/missing/tree")).status).toBe(404);
+  const nodeId = before.session.activeNodeId;
+  const summary = async () => (await request(projectBase + "/task-summaries")).body.sessions
+    .find((s: {id:string}) => s.id === session.id);
+  app.service.db.db.prepare("UPDATE turn_nodes SET status='running' WHERE id=?").run(nodeId);
+  expect(await summary()).toMatchObject({status:"running", statusNodeId:nodeId});
+  app.service.db.db.prepare("INSERT INTO wb_permissions VALUES(?,?,?,?,?,?,?,?)")
+    .run("picker-test", project.id, session.id, nodeId, null, "pending", process.pid, "{}");
+  expect(await summary()).toMatchObject({status:"waiting", statusNodeId:nodeId});
+  app.service.db.db.prepare("DELETE FROM wb_permissions WHERE id='picker-test'").run();
+  app.service.db.db.prepare("UPDATE turn_nodes SET status='failed' WHERE id=?").run(nodeId);
+  expect(await summary()).toMatchObject({status:"failed", statusNodeId:nodeId});
 },45000);

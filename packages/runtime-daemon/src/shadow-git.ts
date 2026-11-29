@@ -31,6 +31,13 @@ interface GitExecResult {
   stderr: string;
 }
 
+export interface SnapshotEntry {
+  path: string;
+  hash: string;
+  /** Null for symlinks and submodules. */
+  size: number | null;
+}
+
 function splitNul(buf: Buffer): string[] {
   const text = buf.toString("utf8");
   if (!text) return [];
@@ -66,7 +73,7 @@ export class ShadowGitEngine {
 
   private async runGit(
     args: string[],
-    options?: { stdin?: string | Buffer; indexFile?: string; withWorktree?: boolean },
+    options?: { stdin?: string | Buffer; indexFile?: string; withWorktree?: boolean; signal?: AbortSignal },
   ): Promise<GitExecResult> {
     const fullArgs =
       options?.withWorktree === false
@@ -83,15 +90,22 @@ export class ShadowGitEngine {
         cwd: this.worktreeRoot,
         env,
         windowsHide: true,
+        signal: options?.signal,
         stdio: ["pipe", "pipe", "pipe"],
       });
 
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
+      let stdinError: Error | undefined;
       child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
       child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+      child.stdin.on("error", (error) => { stdinError = error; });
       child.on("error", reject);
       child.on("close", (code) => {
+        if (code === 0 && stdinError) {
+          reject(stdinError);
+          return;
+        }
         resolve({
           exitCode: code ?? 1,
           stdout: Buffer.concat(stdoutChunks),
@@ -168,14 +182,14 @@ export class ShadowGitEngine {
 
   private async initializeRepository():Promise<void> {
     mkdirSync(this.shadowGitDir, { recursive: true });
-    if (!existsSync(path.join(this.shadowGitDir, "HEAD"))) {
+    const mainCfgPath = path.join(this.shadowGitDir, "config");
+    if (!existsSync(path.join(this.shadowGitDir, "HEAD")) || !existsSync(mainCfgPath)) {
       await this.runGitChecked(["init"], { withWorktree: false });
     }
 
     const customCfgPath = path.join(this.shadowGitDir, "qharness.gitconfig");
     if(!existsSync(customCfgPath)||readFileSync(customCfgPath,"utf8")!==SHADOW_GIT_CONFIG)
       writeFileSync(customCfgPath, SHADOW_GIT_CONFIG, "utf8");
-    const mainCfgPath = path.join(this.shadowGitDir, "config");
     const currentCfg = existsSync(mainCfgPath) ? readFileSync(mainCfgPath, "utf8") : "";
     if (!currentCfg.includes("qharness.gitconfig")) {
       const addition = `\n[include]\n\tpath = qharness.gitconfig\n`;
@@ -321,6 +335,86 @@ export class ShadowGitEngine {
   }
 
   /** Read snapshot objects without checking out the inspected revision. */
+  async trackedPaths(tree: string): Promise<string[]> {
+    this.checkObjectId(tree);
+    const output = await this.runGitChecked(["ls-tree", "-r", "--name-only", "-z", tree], {withWorktree:false});
+    return splitNul(output);
+  }
+
+  /** Read the tree's object IDs and sizes without inflating files or walking the checkout. */
+  async snapshotFileObjects(tree: string): Promise<SnapshotEntry[]> {
+    this.checkObjectId(tree);
+    const output = await this.runGitChecked(["ls-tree", "-r", "-l", "-z", tree], { withWorktree: false });
+    const entries: SnapshotEntry[] = [];
+    for (const record of splitNul(output)) {
+      const match = /^(\d+) \w+ ([a-f0-9]{40}) +([\d-]+)\t([\s\S]+)$/.exec(record);
+      if (!match) throw new Error("Invalid snapshot tree entry");
+      entries.push({ path: match[4]!, hash: match[2]!, size: /^100(?:644|755)$/.test(match[1]!) ? Number(match[3]) : null });
+    }
+    return entries;
+  }
+
+  /** Search immutable Git blobs, with a literal pathspec whitelist or its exact complement. */
+  async grepSnapshot(tree: string, query: string, allowed: string[], excluded: string[], signal: AbortSignal) {
+    this.checkObjectId(tree);
+    signal.throwIfAborted();
+    if (!allowed.length) return [];
+    const excludeLength = excluded.reduce((n, p) => n + p.length + 25, 0);
+    const useExclusions = excludeLength < ARGUMENT_BUDGET && excluded.length < allowed.length;
+    const groups = useExclusions ? [excluded.map(p => ":(top,exclude,literal)" + p)]
+      : this.chunkPaths(allowed.map(literalPathspec));
+    const matched: string[] = [];
+    for (const specs of groups) {
+      signal.throwIfAborted();
+      // -l emits only filenames; --no-textconv prevents configured document converters from executing.
+      const res = await this.runGit(["grep", "--threads=2", "--no-textconv", "--no-recurse-submodules", "-I", "-l", "-z", "-i", "-F", "-e", query, tree, "--", ...specs],
+        { withWorktree: false, signal });
+      if (res.exitCode === 1) continue;
+      if (res.exitCode !== 0) throw new Error("无法检索固定工程快照：" + res.stderr.trim().slice(0, 240));
+      for (const path of splitNul(res.stdout)) {
+        if (!path.startsWith(tree + ":")) throw new Error("Unexpected Git search result");
+        matched.push(path.slice(tree.length + 1));
+      }
+    }
+    return matched;
+  }
+
+  /** Check size before inflation, then read immutable blobs in a single bounded batch. */
+  async readSnapshotPage(hashes: string[], maxFileBytes: number, maxPageBytes: number) {
+    const blobs = new Map<string, Buffer>();
+    if (!hashes.length) return { blobs, consumed: 0 };
+    hashes.forEach(hash => this.checkObjectId(hash));
+    const sizes = (await this.runGitChecked(["cat-file", "--batch-check=%(objectsize)"], {
+      stdin: hashes.join("\n") + "\n", withWorktree: false,
+    })).toString().trim().split("\n");
+    const selected = new Map<string, number>();
+    let budget = maxPageBytes, consumed = 0;
+    for (const [i, hash] of hashes.entries()) {
+      const size = Number(sizes[i]);
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error("Snapshot blob metadata unavailable");
+      if (!selected.has(hash) && size <= maxFileBytes) {
+        if (size > budget) break;
+        selected.set(hash, size);
+        budget -= size;
+      }
+      consumed++;
+    }
+    if (selected.size) {
+      const data = await this.runGitChecked(["cat-file", "--batch"], {
+        stdin: Array.from(selected.keys()).join("\n") + "\n", withWorktree: false,
+      });
+      let pos = 0;
+      for (const [hash, size] of selected) {
+        const nl = data.indexOf(10, pos);
+        if (nl < pos || data.toString("ascii", pos, nl) !== hash + " blob " + size || data[nl + size + 1] !== 10)
+          throw new Error("Invalid snapshot blob batch");
+        blobs.set(hash, data.subarray(nl + 1, nl + 1 + size));
+        pos = nl + size + 2;
+      }
+    }
+    return { blobs, consumed };
+  }
+
   async blobAt(tree: string, relative: string): Promise<string | null> {
     this.checkObjectId(tree);
     await this.ensureInitialized();

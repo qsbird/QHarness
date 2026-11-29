@@ -388,11 +388,15 @@ describe("SessionTreeService & HTTP Server E2E", () => {
     try {
       const { url } = await app.listen(0, "127.0.0.1");
 
-      // 1. Default 3 agents seeded; register 2nd developer for competitive branches
+      // Fresh installations contain only user-configured connections.
       const listAgentsRes = (await (await fetch(`${url}/api/agents`)).json()) as {
         agents: Array<{ id: string; name: string }>;
       };
-      expect(listAgentsRes.agents).toHaveLength(3);
+      expect(listAgentsRes.agents).toHaveLength(0);
+      for (const [n, roles] of [["analysis", ["analyst","reviewer"]], ["implementation", ["analyst","developer"]], ["review", ["reviewer","arbiter"]]] as const) {
+        app.service.createAgent({name:n, modelId:n, provider:"openai-compatible", baseUrl:"http://localhost",
+          enabled:true, thinkingEnabled:false, roles:[...roles]});
+      }
 
       const dev2CreateRes = await fetch(`${url}/api/agents`, {
         method: "POST",

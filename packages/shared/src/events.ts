@@ -1,4 +1,4 @@
-import type { CollectiveDecisionRecord, MultiAgentStage } from "./multi-agent.js";
+import type { CodexReasoningEffort, CollectiveDecisionRecord, MultiAgentStage } from "./multi-agent.js";
 import type {
   ContextManifest,
   HygieneWarning,
@@ -28,6 +28,8 @@ export interface ProjectRecord {
 }
 
 export interface SessionRecord {
+  /** Unset before the first selection, null for the global model. */
+  preferredAgentId?: string | null;
   revision?: number;
   workflow?: import("./workflow.js").TaskWorkflow;
   id: string;
@@ -44,6 +46,9 @@ export interface CreateProjectInput {
 }
 
 export interface RunTurnInput {
+  references?: import("./workbench-turns.js").TurnReference[];
+  /** Ordinary chat may inspect project files while all write and shell tools are disabled. */
+  readOnly?: boolean;
   revisesProposalId?: string;
   mode?: import("./workbench-turns.js").WorkbenchTurnMode;
   anchor?: import("./workbench-turns.js").TurnAnchor;
@@ -56,7 +61,8 @@ export interface RunTurnInput {
   contextManifest?: ContextManifest;
   branchName?: string;
   zoneOverride?: ZoneRule[];
-  agentId?: string;
+  agentId?: string | null;
+  reasoningEffort?: CodexReasoningEffort;
 }
 
 export interface CheckoutInput {
@@ -78,6 +84,12 @@ export interface PromoteCommitInput {
   nodeId: string;
   commitMessage: string;
 }
+
+export type TurnActivity = { nodeId: string } & (
+  | { type: "step_started"; step: number; maxSteps: number }
+  | { type: "tool_start"; toolName: string }
+  | { type: "tool_end"; toolName: string; isError: boolean }
+);
 
 export type WsServerEvent =
   | {type:"workspace_updated";sessionId:string;reason:string}

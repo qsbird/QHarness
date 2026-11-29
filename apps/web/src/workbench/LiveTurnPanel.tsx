@@ -1,6 +1,7 @@
+import { RichText } from "./MarkdownReply";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeftRight, Check, ChevronDown, ChevronRight, Link2, LoaderCircle } from "lucide-react";
-import type { DiscussionChoice, TurnAnchor } from "@qharness/shared";
+import type { DiscussionChoice, DiscussionView, TurnAnchor } from "@qharness/shared";
 import { Dialog } from "./Dialogs";
 import { Diffs } from "./TurnContent";
 import { historicalFile, useLiveTurn } from "./live-turn";
@@ -11,10 +12,12 @@ export function HistoricalAnchor({
   head,
   anchor,
   onUse,
+  onLocate,
 }: {
   session: string;
   head: string | null;
   anchor: TurnAnchor;
+  onLocate?: (anchor: TurnAnchor) => void;
   onUse: (text: string) => void;
 }) {
   const [open, setOpen] = useState(false),
@@ -105,6 +108,7 @@ export function HistoricalAnchor({
             )}
             {location && <p className="inline-status">{location}</p>}
             <footer>
+              {onLocate && <button className="outline" onClick={() => {setOpen(false); onLocate(anchor);}}>定位到来源轮差异</button>}
               <button
                 className="primary"
                 disabled={!lines}
@@ -134,6 +138,7 @@ interface Props {
   override?: DiscussionChoice;
   onStop: () => void;
   onRetry: () => void;
+  onDiscussAgain: (participants: DiscussionView["participants"]) => void;
   onAdjust: () => void;
   onApply: (action: "apply" | "discard" | "refresh") => void;
 }
@@ -148,6 +153,7 @@ export function LiveTurnPanel({
   override,
   onStop,
   onRetry,
+  onDiscussAgain,
   onApply,
   onAdjust,
 }: Props) {
@@ -275,10 +281,10 @@ export function LiveTurnPanel({
             <article key={s} className={"answer " + (d.choice?.includes(s) ? "accepted" : "")}>
               <span className={"model-letter side-" + s}>{s}</span>
               <small>
-                {d.participants[s].name} · {d.participants[s].modelId}
+                {d.participants[s].modelId} · {d.participants[s].provider}
               </small>
               {finished ? (
-                <p className="live-answer">{d.finals?.[s]}</p>
+                <RichText text={d.finals?.[s] ?? ""} />
               ) : (
                 <p>
                   {attempt?.phase === "cross" ? "复核" : "初答"} · {status}
@@ -288,7 +294,7 @@ export function LiveTurnPanel({
               {showOriginal && d.drafts && (
                 <div className="original">
                   <strong>独立初答</strong>
-                  <p className="live-answer">{d.drafts[s]}</p>
+                  <RichText text={d.drafts[s]} />
                 </div>
               )}
             </article>
@@ -304,17 +310,23 @@ export function LiveTurnPanel({
             {showOriginal ? <ChevronDown size={13} /> : <ChevronRight size={13} />}独立初答
           </button>
         )}
+        {(finished || failed) && <button className="quiet-link" disabled={data.busy}
+          title="在当前工作位置填入原问题，可补充材料后发送"
+          onClick={() => onDiscussAgain(d.participants)}>用原问题新开讨论</button>}
       </div>
       {frozen && <pre className="merge-code frozen-input">{frozen}</pre>}
       {error && <p>{error}</p>}
       {finished ? (
         <div className="choice-bar">
-          <strong>{d.choice ? "已采纳 " + d.choice : "采纳到后续对话"}</strong>
+          <strong>{d.choice ? "已采纳 " + d.choice + " · " + (d.choice === "A+B"
+            ? [d.participants.A.modelId, d.participants.B.modelId].join("、")
+            : d.participants[d.choice].modelId) : "采纳到后续对话"}</strong>
           {(["A", "B", "A+B"] as const).map((c) => (
             <button
               className={d.choice === c ? "chosen" : ""}
               key={c}
               aria-pressed={d.choice === c}
+              title={c === "A+B" ? "将两份最终答复带入后续对话" : "采纳 " + d.participants[c].modelId + " 的最终答复"}
               disabled={!editable || data.busy}
               onClick={() => onChoose(c)}
             >
@@ -331,7 +343,8 @@ export function LiveTurnPanel({
         <div className="discussion-state">
           {" "}
           {d.phase === "unknown" ? "上次请求结果未知" : d.phase === "stopped" ? "已停止" : "执行失败"}
-          <button className="quiet-link" disabled={!editable || data.busy} onClick={onRetry}>
+          <button className="quiet-link" title="沿用当时的共同输入和已完成的回答"
+            disabled={!editable || data.busy} onClick={onRetry}>
             重试未完成步骤
           </button>
         </div>
@@ -372,9 +385,9 @@ export function LiveTurnPanel({
 }
 
 
-export function PriorTurnPanel({node,session}:{node:StudioTurn;session:string}) {
+export function PriorTurnPanel({node,session,onDiscussAgain}:{node:StudioTurn;session:string;onDiscussAgain:Props["onDiscussAgain"]}) {
   const data=useLiveTurn(session,node,0);
   const idle=()=>{};
   return <LiveTurnPanel node={node} data={data} editable={false} allowOverride={false}
-    onChoose={idle} onSkip={idle} onOverride={idle} onRetry={idle} onStop={idle} onApply={idle} onAdjust={idle}/>;
+    onChoose={idle} onSkip={idle} onOverride={idle} onRetry={idle} onStop={idle} onApply={idle} onAdjust={idle} onDiscussAgain={onDiscussAgain}/>;
 }

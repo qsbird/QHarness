@@ -1,4 +1,6 @@
-import {useEffect,useRef,useState} from "react";
+import { RichText } from "./MarkdownReply";
+import { TurnMaterials } from "./TurnMaterials";
+import {useEffect,useLayoutEffect,useRef,useState} from "react";
 import type {TurnMessageRecord,TurnNode} from "@qharness/shared";
 import {ArrowUpRight} from "lucide-react";
 import {req} from "../api";
@@ -17,9 +19,15 @@ export function ToolLog({messages}:{messages:TurnMessageRecord[]}){
     return <details key={m.id}><summary>{p.toolName??"工具"} · {p.isError?"失败":"完成"}</summary><pre>{textOf(m)||JSON.stringify(m.payload,null,2)}</pre></details>;
   })}</details>;
 }
-export function Transcript({task,head,onInspect}:{task:Task;head:string;onInspect:(id:string)=>void}){
+export function Transcript({task,head,onInspect,onReady}:{task:Task;head:string;onInspect:(id:string)=>void;onReady?:()=>void}){
   const [page,setPage]=useState<Page>(),[error,setError]=useState(""),[busy,setBusy]=useState(false);
   const generation=useRef(0), root=useRef<HTMLDivElement>(null);
+  const notified = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (page?.head !== head || notified.current === head) return;
+    notified.current = head;
+    onReady?.();
+  }, [page, head, onReady]);
   const route="/api/sessions/"+task.id+"/transcript?limit=16&head="+encodeURIComponent(head);
   useEffect(()=>{const ticket=++generation.current;setPage(undefined);setError("");
     void req<Page>(route+"&before="+encodeURIComponent(head)).then(p=>{if(ticket===generation.current)setPage(p);}).catch(e=>{if(ticket===generation.current)setError(e.message);});
@@ -35,5 +43,6 @@ export function Transcript({task,head,onInspect}:{task:Task;head:string;onInspec
   return <div className="past-turns" ref={root}>{error&&<p role="alert">{error}</p>}
     {page?.before&&<button className="quiet-link" disabled={busy} onClick={older}>加载更早的对话</button>}
     {page?.turns.map(({node,messages})=><div key={node.id}><button className="past-title" onClick={()=>onInspect(node.id)}>#{numberOf(task.turns,node.id)}<span>{titleOf(node)}</span><ArrowUpRight size={12}/></button>
-      <p>{node.userPrompt}</p><p>{messages.filter(m=>m.role==="assistant").map(textOf).filter(Boolean).join("\n")||node.capsule?.summary}</p><ToolLog messages={messages}/></div>)}</div>;
+      <p>{node.userPrompt}</p><TurnMaterials meta={node.contextManifest.turn}/>
+      <RichText text={messages.filter(m=>m.role==="assistant").map(textOf).filter(Boolean).join("\n")||node.capsule?.summary||""} /><ToolLog messages={messages}/></div>)}</div>;
 }

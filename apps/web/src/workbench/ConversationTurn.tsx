@@ -9,9 +9,12 @@ import {
   type StudioTurn,
   type Task,
 } from "./model";
-import { Diffs, DiscussCard, RichText } from "./TurnContent";
+import { Diffs, DiscussCard } from "./TurnContent";
+import { RichText } from "./MarkdownReply";
+import type { TurnAnchor } from "@qharness/shared";
 import type { ReactNode } from "react";
 import { HistoricalAnchor } from "./LiveTurnPanel";
+import { TurnMaterials } from "./TurnMaterials";
 
 export function Mark({ small = false }: { small?: boolean }) {
   return (
@@ -43,6 +46,9 @@ interface Props {
   onAnchor: (a: Anchor) => void;
   onInspect: (id: string) => void;
   onReview: () => void;
+  onWriteback?: () => void;
+  locationAnchor?: Anchor | null;
+  onLocateAnchor?: (anchor: Anchor) => void;
   onChoose: (c: Choice) => void;
   onSkip: () => void;
   onPhase: (phase: "draft" | "stopped") => void;
@@ -58,6 +64,7 @@ export function ConversationTurn({
   onAnchor,
   onInspect,
   onReview,
+  onWriteback, locationAnchor, onLocateAnchor,
   onChoose,
   onSkip,
   onPhase,
@@ -73,6 +80,7 @@ export function ConversationTurn({
     minute: "2-digit",
     hour12: false,
   }).format(n.createdAt);
+  const locate = (a: TurnAnchor) => onLocateAnchor?.({nodeId:a.originNodeId, path:a.path, side:a.side, start:a.startLine, end:a.endLine, text:""});
   const diff = (
     <Diffs
       nodeId={n.id}
@@ -81,6 +89,8 @@ export function ConversationTurn({
       discussions={task.turns
         .filter((t) => t.anchor?.nodeId === n.id)
         .map((t) => ({ id: t.id, anchor: t.anchor! }))}
+      locationAnchor={locationAnchor}
+      onWriteback={onWriteback}
       onInspect={onInspect}
       onPick={onAnchor}
       onReview={patches.length ? onReview : undefined}
@@ -103,6 +113,7 @@ export function ConversationTurn({
           <time>{time}</time>
         </div>
         <div className="user-bubble">{n.userPrompt}</div>
+        <TurnMaterials meta={n.contextManifest.turn}/>
       </div>
       <div className="assistant-turn">
         <div className="speaker assistant-speaker">
@@ -110,8 +121,8 @@ export function ConversationTurn({
           <strong>QHarness</strong>
           <span className="speaker-model">
             {n.discussion || n.contextManifest.turn?.mode === "discuss"
-              ? "模型 A + B"
-              : (n.agentName?.replace(/^示例/, "") ?? "工程默认模型")}
+              ? "本轮双模型讨论"
+              : (n.agentName?.startsWith("示例模型") ? "本地演示" : n.agentName ?? "工程默认模型")}
           </span>
         </div>
         {n.contextManifest.turn?.anchor && (
@@ -119,6 +130,7 @@ export function ConversationTurn({
             session={task.id}
             head={task.head}
             anchor={n.contextManifest.turn.anchor}
+            onLocate={onLocateAnchor && locate}
             onUse={(text) => {
               const a = n.contextManifest.turn!.anchor!;
               onAnchor({
@@ -133,16 +145,14 @@ export function ConversationTurn({
           />
         )}
         {n.anchor && !n.contextManifest.turn?.anchor && (
-          <button className="ref-link" onClick={() => onInspect(n.anchor!.nodeId)}>
+          <button className="ref-link" onClick={() => onLocateAnchor ? onLocateAnchor(n.anchor!) : onInspect(n.anchor!.nodeId)}>
             <Link2 size={13} />
             {anchorName(n.anchor)}
             <ArrowUpRight size={12} />
           </button>
         )}
         {n.body && (
-          <p className="reply-text">
-            <RichText text={n.body} />
-          </p>
+          <div className="reply-text"><RichText text={n.body} /></div>
         )}
         {(n.status === "failed" || n.status === "aborted") && (
           <div className="turn-state">
@@ -168,6 +178,7 @@ export function ConversationTurn({
               session={task.id}
               head={task.head}
               anchor={finding.anchor}
+              onLocate={onLocateAnchor && locate}
               onUse={(text) =>
                 onAnchor({
                   nodeId: finding.anchor.originNodeId,

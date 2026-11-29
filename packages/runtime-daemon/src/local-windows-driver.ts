@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   FileChangeStat,
   FileDiffEntry,
@@ -63,6 +64,13 @@ export function getDefaultQHarnessDataDir(): string {
   }
   const base =
     process.env.LOCALAPPDATA ?? path.join(process.env.USERPROFILE ?? ".", "AppData", "Local");
+  if (process.platform === "win32" && /[\\/]#!sandbox\.\{[a-f0-9-]+\}(?:[\\/]|$)/i.test(base)) {
+    // Keep a source checkout's data in its writable workspace across Codex sandbox sessions.
+    const checkout = fileURLToPath(new URL("../../../", import.meta.url));
+    if (existsSync(path.join(checkout, "packages", "runtime-daemon", "package.json"))) {
+      return path.join(checkout, ".qharness-data");
+    }
+  }
   return path.join(base, "QHarness", "data");
 }
 

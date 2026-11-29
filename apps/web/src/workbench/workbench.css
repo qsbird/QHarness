@@ -1093,6 +1093,7 @@ kbd {
 .model-picker:focus-within {
   outline: 2px solid var(--accent);
 }
+.effort-picker { flex-shrink: 0; white-space: nowrap; }
 .toolbar-space {
   flex: 1;
 }
@@ -2025,3 +2026,58 @@ kbd {
 
 .code-discussions{padding:3px 12px 4px 48px;font-size:11px;color:var(--muted)}
 .code-discussions summary{cursor:pointer}
+
+span.model-picker { cursor: default; }
+.qh-app.workspace-entry {
+  overflow: auto;
+  padding: clamp(16px, 5vw, 56px);
+  background: var(--side);
+}
+.entry-card {
+  width: min(100%, 540px);
+  background: var(--surface);
+  padding: clamp(20px, 4vw, 34px);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  display: grid;
+  gap: 16px;
+  box-shadow: 0 10px 36px #192e2110;
+}
+.entry-brand, .entry-links { display:flex; align-items:center; gap:10px; }
+.entry-brand { font-weight:650; color:var(--accent); }
+.entry-card h1 { font-size:24px; }
+.entry-card > p { color:var(--muted); }
+.entry-card > .primary { justify-self:start; }
+.entry-links { justify-content:space-between; }
+.compose-toolbar { flex-wrap:wrap; row-gap:6px; }
+.qh-app .demo-enter, .qh-app .model-setup {
+  display:inline-flex; gap:6px; align-items:center; color:var(--accent);
+  font-weight:600; font-size:12px; padding:3px 7px; border-radius:5px;
+  background:var(--accent-pale);
+}
+.qh-app .access-picker {
+  background:var(--sub); color:var(--body); border:1px solid var(--line); border-radius:5px;
+  font-size:11px; max-width:100%; padding:3px;
+}
+.compose-toolbar .model-picker { max-width:min(38vw, 280px); }
+.command-list {
+  position:absolute; bottom:calc(100% + 7px); left:0; z-index:5;
+  width:min(290px, 100%); border:1px solid var(--line); border-radius:9px;
+  padding:4px; background:var(--surface); box-shadow:0 5px 20px #21302418;
+}
+.command-list small { display:block; padding:6px; color:var(--muted); }
+.qh-app .command-list .slash-option {
+  position:static; width:100%; padding:6px 9px; border:none; box-shadow:none;
+  border-radius:5px; color:var(--body); font-size:12px; justify-content:flex-start;
+}
+.command-list .slash-option strong { min-width:78px; font:600 12px var(--mono); color:var(--accent); }
+.qh-app .command-list .slash-option.active, .qh-app .command-list .slash-option:hover { background:var(--accent-pale); }
+@media(max-width:620px) {
+  .qh-app.workspace-entry { display:grid; grid-template-columns:1fr; }
+  .compose-toolbar .compose-branch { display:none; }
+}
+.discussion-models { display: grid; gap: 7px; margin-bottom: 8px; color: var(--muted); }
+.discussion-pair { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+.discussion-pair label { min-width: 0; display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.discussion-pair select { min-width: 0; max-width: min(190px, 50vw); background: var(--input); border: 1px solid var(--line); border-radius: 4px; }
+.discussion-models .quiet-link { justify-self: start; }

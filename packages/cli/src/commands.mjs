@@ -5,8 +5,17 @@ import {spawn} from "node:child_process";
 import {setTimeout as delay} from "node:timers/promises";
 import {Failure,get,post,http,project,endpoint,nodeId,waitTurn} from "./client.mjs";
 import {management} from "./management.mjs";
-export const help="qh init . | doctor | web [--task ID]\nqh task list | new TITLE --preset feature | show ID | continue ID --text TEXT\nqh tree | diff [NODE] | review [NODE] | rewind NODE | fork NODE [NAME]\nqh discuss run TASK --models A,B --text TEXT | show TASK NODE | choose TASK NODE A|B|A+B | retry TASK NODE\nqh undo NODE | merge SOURCE TARGET [--code] | apply-to-project [NODE] | apply OPERATION\nqh stage [complete|skip|set INDEX] | preset list|edit [ID] --file JSON\nqh run start TASK | compare RUN | candidate diff RUN NODE | decision preview RUN NODE\nqh model list|test ALIAS | project settings [--approval policy|ask]\nqh permission list [RUN] | permission allow ID --once | permission deny ID\n全局参数 --project 路径 --task ID --json --no-input --request-id ID。交互输入 /help 查看命令。";
+export const help="qh init . | doctor | web [--task ID]\nqh task list | new TITLE --preset feature | show ID | continue ID --text TEXT\nqh tree | diff [NODE] | review [NODE] | rewind NODE | fork NODE [NAME]\nqh discuss run TASK --models A,B --text TEXT | show TASK NODE | choose TASK NODE A|B|A+B | retry TASK NODE\nqh undo NODE | merge SOURCE TARGET [--code] | apply-to-project [NODE] | apply OPERATION\nqh stage [complete|skip|set INDEX] | preset list|edit [ID] --file JSON\nqh run start TASK | compare RUN | candidate diff RUN NODE | decision preview RUN NODE\nqh ask TEXT [--model NAME] (只读) | qh task continue --text TEXT [--model NAME] (允许修改)\nqh resume [TASK] | qh model current|use NAME|use default|list|test NAME | project settings [--approval policy|ask]\nqh permission list [RUN] | permission allow ID --once | permission deny ID\n全局参数 --project 路径 --task ID --json --no-input --request-id ID。交互输入 /help 查看命令。";
 const required=(v,msg)=>{if(!v)throw new Failure(2,msg);return v;};
+const eligible = a => a.enabled && (a.hasApiKey || a.provider === "openai-compatible");
+function findConnection(agents, name) {
+  const enabled = agents.filter(a => a.enabled);
+  const exact = enabled.find(a => a.id === name);
+  if (exact) return exact;
+  const matches = enabled.filter(a => a.name === name || a.modelId === name);
+  if (matches.length > 1) throw new Failure(2, "多条连接同名，请通过 qh model list 查看并指定连接 ID");
+  return required(matches[0], "找不到已启用的模型 " + name);
+}
 const wait=async(base,id,detach)=>{if(detach)return {nodeId:id};const r=await waitTurn(base,id);if(r.node.status!=="completed")throw new Failure(1,r.node.errorMessage??r.node.status);return r;};
 export async function execute(args,f){
   const [cmd,sub,a,b,c]=args, rid=f["request-id"]??randomUUID();
@@ -23,7 +32,7 @@ export async function execute(args,f){
     if(sub==="list")return get("agents");
     if(sub==="add"){const profile=JSON.parse(await readFile(required(f.file,"--file 需要配置文件"),"utf8"));return post("agents",{...profile,name:a??profile.name});}
   }
-  let selected=f.task??(["show","continue","attach"].includes(sub)&&cmd==="task"?a:cmd==="discuss"||cmd==="run"&&sub==="start"?a:undefined);
+  let selected=(cmd==="resume"?sub:undefined)??f.task??(["show","continue","attach"].includes(sub)&&cmd==="task"?a:cmd==="discuss"||cmd==="run"&&sub==="start"?a:undefined);
   const runArg=cmd==="compare"?sub:a;
   const runCommand=cmd==="compare"||cmd==="candidate"||cmd==="check"||cmd==="spec"||cmd==="review"&&sub==="list"||cmd==="decision"&&!["apply","undo"].includes(sub)||cmd==="run"&&sub!=="start";
   if(runCommand&&runArg)selected=(await get("runs/"+encodeURIComponent(runArg))).sessionId;
@@ -67,7 +76,31 @@ export async function execute(args,f){
   const tree=await get(base+"tree"), head=tree.session.activeNodeId;
   const mutate=(action,data,method="POST")=>http(method,base+action,{expectedSessionRevision:tree.session.revision,requestId:rid,...data});
   const send=async data=>(await mutate("turns",{parentId:head,...data})).node.id;
-  const lookup=async id=>{const {agents}=await get("agents");return required(agents.find(x=>x.enabled&&(x.id===id||x.name===id))?.id,"找不到已启用的模型 "+id);};
+  const lookup=async id=>findConnection((await get("agents")).agents,id).id;
+  async function replyConnection() {
+    const agents = (await get("agents")).agents.filter(eligible);
+    const preference = tree.session.preferredAgentId;
+    return preference === null ? undefined : agents.find(a => a.id === preference) ?? agents[0];
+  }
+  if(cmd==="resume") {
+    await http("PUT", projectBase+"active-session", {sessionId:selected});
+    return {session:tree.session,project:proj.name};
+  }
+  if(cmd==="model"){
+    if(!sub || sub==="current"){
+      const agent = await replyConnection();
+      return {model:agent?.modelId ?? (await get("settings")).modelId, agentId:agent?.id ?? null, task:selected};
+    }
+    if(sub==="use"){
+      const name=required(a,"请提供连接名、ID 或 default");
+      const connection = name==="default" ? null : findConnection((await get("agents")).agents,name);
+      if (connection && !eligible(connection)) throw new Failure(2,"此连接尚未配置凭据，请在工程与模型中完成配置。");
+      const agentId = connection?.id ?? null;
+      await mutate("reply-model",{agentId},"PUT");
+      return {model:connection?.modelId ?? (await get("settings")).modelId, agentId, task:selected};
+    }
+    throw new Failure(2,"使用 qh model list、current、use 或 test");
+  }
   if(cmd==="web"){const url=endpoint+"/?session="+encodeURIComponent(selected);if(!f["no-open"]&&!f.json){
     const [exe,...prefix]=process.platform==="win32"?["rundll32.exe","url.dll,FileProtocolHandler"]:process.platform==="darwin"?["open"]:["xdg-open"];
     const child=spawn(exe,[...prefix,url],{detached:true,stdio:"ignore",windowsHide:true});child.unref();
@@ -86,7 +119,8 @@ export async function execute(args,f){
   if(cmd==="task"&&sub==="continue"||cmd==="ask"||cmd==="review"&&sub!=="list"||cmd==="edit"){
     const target=cmd==="review"?nodeId(tree,sub):head;
     const prompt=f.text??(cmd==="review"?"评审本轮代码改动":cmd==="ask"?args.slice(1).join(" "):"");
-    const id=await send({prompt:required(prompt,"需要问题或 --text"),mode:cmd==="review"?"review":cmd==="edit"?"edit_proposal":"agent",readOnly:cmd==="ask",agentId:f.model?await lookup(f.model):undefined,reviewNodeId:cmd==="review"?target:undefined,anchor:f.anchor?JSON.parse(f.anchor):undefined});
+    const agentId = f.model ? await lookup(f.model) : (await replyConnection())?.id ?? null;
+    const id=await send({prompt:required(prompt,"需要问题或 --text"),mode:cmd==="review"?"review":cmd==="edit"?"edit_proposal":"agent",readOnly:cmd==="ask",agentId,reviewNodeId:cmd==="review"?target:undefined,anchor:f.anchor?JSON.parse(f.anchor):undefined});
     return wait(base,id,f.detach);
   }
   if(cmd==="discuss"){

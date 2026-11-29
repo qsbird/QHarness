@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,12 +11,14 @@ import {
   createAgentRuntime,
   completeTextViaAcp,
   createDeepSeekRuntime,
+  createReadOnlyTools,
   createRuntimeTools,
   formatContextAsAcpPrompt,
   runAcpAgentTurn,
   runQAgentTurn,
 } from "@qharness/agent-core";
 import { LocalWindowsRuntime } from "@qharness/runtime-daemon";
+import { isCodexReasoningEffort } from "@qharness/shared";
 import type {
   AgentProfile,
   AiZoneScanProposal,
@@ -58,7 +60,10 @@ import { ManagementControls } from "./management.js";
 import { OAuthManager, detectCliTools } from "./oauth-manager.js";
 import { SqliteCredentialStore } from "./oauth-store.js";
 import { DiscussionStore, acpIdentity, conflict, freezeInput, identity, readOnlyAnswer, type FrozenInput } from "./discussions.js";
+import { DiscussionFiles } from "./discussion-snapshot.js";
 import { anchoredLines, parseAnswerJson,parseProposedEdit, replaceSelection } from "./selected-edit.js";
+import { resolveTurnReferences } from "./turn-references.js";
+import { configurationKey, recordTest, testFailure, withLastTest } from "./model-diagnostics.js";
 import type { Participant, ResultSelection } from "@qharness/shared";
 
 export interface ModelFactoryOverride {
@@ -79,8 +84,14 @@ export interface SessionTreeServiceOptions {
 
 interface ActiveRunControl {
   abortController: AbortController;
-  steeringQueue: string[];
+  steeringQueue?: string[];
   promise: Promise<TurnNode>;
+}
+
+interface ProjectImportResult {
+  project: ProjectRecord;
+  session: SessionRecord;
+  nodes: TurnNode[];
 }
 
 export class SessionTreeService {
@@ -97,6 +108,7 @@ export class SessionTreeService {
   private readonly modelFactory?: ModelFactoryOverride;
   private readonly onEvent?: (event: WsServerEvent) => void;
   private readonly runtimes = new Map<string, LocalWindowsRuntime>();
+  private readonly projectImports = new Map<string, Promise<ProjectImportResult>>();
   private readonly taskWorkspaces: TaskWorkspaces;
   private readonly candidateSessions = new Set<string>();
   private readonly activeRuns = new Map<string, ActiveRunControl>();
@@ -211,6 +223,7 @@ export class SessionTreeService {
   async testModel(agentId: string) {
     const agent = this.db.getAgentProfile(agentId);
     if (!agent) throw issue(404, "找不到模型档案");
+    const signature = configurationKey(this.db, agent);
     const started = Date.now(),
       signal = AbortSignal.timeout(30_000),
       prompt = "Reply only with OK.";
@@ -240,13 +253,11 @@ export class SessionTreeService {
       if (!response?.trim() || (agent.provider === "agy-acp" && response === "(empty ACP response)"))
         throw new Error("empty");
     } catch (error) {
-      const detail = signal.aborted
-        ? "连接超时"
-        : (error as NodeJS.ErrnoException).code === "ENOENT"
-          ? "找不到本地模型命令"
-          : "未收到模型答复，请检查凭证、网络和模型名";
+      const detail = testFailure(error, signal.aborted);
+      recordTest(this.db, agent.id, signature, {startedAt:started, testedAt:Date.now(), elapsedMs:Date.now()-started, ok:false, detail});
       throw issue(502, agent.name + " · " + detail);
     }
+    recordTest(this.db, agent.id, signature, {startedAt:started, testedAt:Date.now(), elapsedMs:Date.now()-started, ok:true, detail:"测试通过"});
     return {
       agentId: agent.id,
       name: agent.name,
@@ -305,7 +316,7 @@ export class SessionTreeService {
   }
 
   listAgents(): AgentProfile[] {
-    return this.db.listAgentProfiles();
+    return this.db.listAgentProfiles().map(p => withLastTest(this.db,p));
   }
 
   createAgent(input: CreateAgentProfileInput): AgentProfile {
@@ -313,7 +324,7 @@ export class SessionTreeService {
   }
 
   updateAgent(id: string, partial: UpdateAgentProfileInput): AgentProfile {
-    return this.db.updateAgentProfile(id, partial);
+    return withLastTest(this.db,this.db.updateAgentProfile(id, partial));
   }
 
   deleteAgent(id: string): boolean {
@@ -504,32 +515,42 @@ export class SessionTreeService {
     return { session, project };
   }
 
-  async createProject(input: CreateProjectInput): Promise<{
-    project: ProjectRecord;
-    session: SessionRecord;
-    nodes: TurnNode[];
-  }> {
+  async createProject(input: CreateProjectInput): Promise<ProjectImportResult> {
     const resolvedRoot = path.resolve(input.rootPath);
     if (!existsSync(resolvedRoot)) {
       throw new Error(`Project directory does not exist: ${resolvedRoot}`);
     }
+    const root = realpathSync(resolvedRoot);
+    const key = root.toLowerCase();
+    const pending = this.projectImports.get(key);
+    if (pending) return pending;
 
-    const existing = this.db.getProjectByRootPath(resolvedRoot);
+    const importing = this.importProject(root, input.name);
+    this.projectImports.set(key, importing);
+    try {
+      return await importing;
+    } finally {
+      this.projectImports.delete(key);
+    }
+  }
+
+  private async importProject(root: string, name?: string): Promise<ProjectImportResult> {
+    const existing = this.db.getProjectByRootPath(root);
     if (existing) {
       const sessions = this.db.listSessions(existing.id);
       const session =
         (existing.activeSessionId
           ? sessions.find((s) => s.id === existing.activeSessionId)
           : sessions[0]) ?? (await this.createSession(existing.id, "Main Session")).session;
-      return {
-        project: existing,
-        session,
-        nodes: this.db.listTurnNodes(session.id),
-      };
+      const nodes = this.db.listTurnNodes(session.id);
+      if (!session.activeNodeId && nodes.length === 0) {
+        nodes.push(await this.createBaselineCheckpoint(existing, session));
+      }
+      return { project: this.getProjectOrThrow(existing.id), session, nodes };
     }
 
-    const tempRt = new LocalWindowsRuntime(resolvedRoot, { dataDir: this.dataDir });
-    const prescan = await tempRt.inspectRepo();
+    const source = new LocalWindowsRuntime(root, { dataDir: this.dataDir });
+    const prescan = await source.inspectRepo();
     const initialPolicy: ZonePolicy = {
       version: 1,
       defaultZone: "readonly",
@@ -542,16 +563,13 @@ export class SessionTreeService {
     const now = Date.now();
     const project: ProjectRecord = {
       id: projectId,
-      name: input.name?.trim() || path.basename(resolvedRoot),
-      rootPath: tempRt.realRootPath,
+      name: name?.trim() || path.basename(root),
+      rootPath: source.realRootPath,
       driverType: "local-windows",
       zonePolicy: initialPolicy,
       activeSessionId: sessionId,
       createdAt: now,
     };
-    this.db.insertProject(project);
-    this.runtimes.set(project.id, tempRt);
-
     const session: SessionRecord = {
       id: sessionId,
       projectId,
@@ -560,9 +578,20 @@ export class SessionTreeService {
       activeBranchName: "main",
       createdAt: now,
     };
-    this.db.insertSession(session);
-
-    const rootNode = await this.createBaselineCheckpoint(project, session);
+    const runtime = await this.taskWorkspaces.open(project, session, source, null);
+    const rootNode = await this.buildBaselineCheckpoint(project, session, runtime, source);
+    session.activeNodeId = rootNode.id;
+    this.db.db.exec("SAVEPOINT import_project");
+    try {
+      this.db.insertProject(project);
+      this.db.insertSession(session);
+      this.db.insertTurnNode(rootNode);
+      this.db.db.exec("RELEASE import_project");
+    } catch (error) {
+      this.db.db.exec("ROLLBACK TO import_project; RELEASE import_project");
+      throw error;
+    }
+    this.runtimes.set(project.id, source);
     return { project, session, nodes: [rootNode] };
   }
 
@@ -571,10 +600,23 @@ export class SessionTreeService {
     session: SessionRecord,
   ): Promise<TurnNode> {
     const runtime = await this.getTaskRuntime(session.id);
+    const rootNode = await this.buildBaselineCheckpoint(project, session, runtime, this.getRuntime(project));
+    this.db.insertTurnNode(rootNode);
+    this.db.updateSessionActive(session.id, rootNode.id, "main");
+    session.activeNodeId = rootNode.id;
+    return rootNode;
+  }
+
+  private async buildBaselineCheckpoint(
+    project: ProjectRecord,
+    session: SessionRecord,
+    runtime: LocalWindowsRuntime,
+    source: LocalWindowsRuntime,
+  ): Promise<TurnNode> {
     const treeHash = await runtime.snapshotCapture(project.zonePolicy);
-    const realHead = await this.getRuntime(project).getRealGitHead();
+    const realHead = await source.getRealGitHead();
     const now = Date.now();
-    const rootNode: TurnNode = {
+    return {
       id: uuidv7(),
       sessionId: session.id,
       parentId: session.activeNodeId,
@@ -600,10 +642,6 @@ export class SessionTreeService {
       createdAt: now,
       completedAt: now,
     };
-    this.db.insertTurnNode(rootNode);
-    this.db.updateSessionActive(session.id, rootNode.id, "main");
-    session.activeNodeId = rootNode.id;
-    return rootNode;
   }
 
   async useProjectBaseline(sessionId: string) {
@@ -915,6 +953,21 @@ export class SessionTreeService {
     const mode = input.mode ?? "agent";
     if (!["agent", "review", "discuss", "edit_proposal"].includes(mode))
       throw new Error("未知轮次模式。");
+    if (input.readOnly !== undefined && typeof input.readOnly !== "boolean") throw issue(400, "只读设置无效。");
+    const agentId = input.agentId === undefined ? session.preferredAgentId : input.agentId;
+    const profile = mode !== "discuss" && agentId ? this.requireProfile(agentId) : null;
+    const frozenAnswer = mode !== "agent" || !!input.anchor;
+    const readOnly = frozenAnswer || input.readOnly === true;
+    if (readOnly && profile?.provider === "agy-acp") {
+      throw issue(400, "此 ACP 连接不支持本轮只读执行。请选择 API 模型。");
+    }
+    if (input.reasoningEffort !== undefined && (
+      mode === "discuss" || profile?.provider !== "openai-codex" || !profile.thinkingEnabled ||
+      !isCodexReasoningEffort(input.reasoningEffort)
+    )) throw issue(400, "请为支持推理的 Codex 模型选择有效的 effort。");
+    const selectedAgent = profile && input.reasoningEffort !== undefined
+      ? { ...profile, reasoningEffort: input.reasoningEffort }
+      : profile;
     if (mode === "edit_proposal" && !input.anchor) throw new Error("请先选择要修改的行段。");
     if (this.db.listTurnNodes(sessionId).some((n) => n.status === "running"))
       throw conflict("此任务还有轮次正在执行。");
@@ -946,7 +999,7 @@ export class SessionTreeService {
     const preTreeHash = await runtime.snapshotCapture(project.zonePolicy, branchOverrides);
     const realHeadCommit = await runtime.getRealGitHead();
 
-    const selectedAgent = input.agentId ? this.requireProfile(input.agentId) : null;
+    const profiles = mode === "discuss" ? this.discussionProfiles(input) : selectedAgent ? [selectedAgent] : [];
     const nodeId = uuidv7();
     const node: TurnNode = {
       id: nodeId,
@@ -955,7 +1008,7 @@ export class SessionTreeService {
       branchName,
       kind: "agent_turn",
       status: "running",
-      agentName: selectedAgent?.name,
+      agentName: profiles.length ? profiles.map(p => p.modelId).join(" / ") : this.db.getDeepSeekSettings().modelId,
       userPrompt: input.prompt,
       contextManifest: manifest,
       zoneOverride: input.zoneOverride,
@@ -971,11 +1024,8 @@ export class SessionTreeService {
     };
     const workflow = refreshedSession.workflow;
     node.stageAtStart = workflow?.preset.stages[workflow.stageIndex]?.id;
-    const readOnly = mode !== "agent" || !!input.anchor;
-    const profiles =
-      mode === "discuss" ? this.discussionProfiles(input) : selectedAgent ? [selectedAgent] : [];
     if (readOnly && profiles.some((p) => p.provider === "agy-acp"))
-      throw new Error("此 ACP 连接无法提供无工具冻结输入，请选择 API 模型。");
+      throw new Error("此 ACP 连接不支持本轮固定快照的只读执行，请选择 API 模型。");
     const runtimes = profiles.length
       ? profiles
           .filter((p) => p.provider !== "agy-acp")
@@ -985,21 +1035,21 @@ export class SessionTreeService {
       identity(profiles[i]?.id ?? "default", profiles[i]?.name ?? rt.model.name, rt),
     );
     if (selectedAgent?.provider === "agy-acp") participants.push(acpIdentity(selectedAgent));
-    const { frozen, anchor } = await this.prepareTurn(
+    const { frozen, anchor, referenceLabels } = await this.prepareTurn(
       project,
       node,
       input,
-      readOnly,
+      frozenAnswer,
       runtime,
       participants,
       runtimes,
-      selectedAgent?.systemPromptSuffix,
     );
     node.contextManifest = {
       ...manifest,
       turn: {
         mode,
         inputId: frozen.inputId,
+        referenceLabels,
         revisesProposalId: input.revisesProposalId,
         readOnly,
         anchor,
@@ -1038,7 +1088,7 @@ export class SessionTreeService {
     const abortController = new AbortController();
     const steeringQueue: string[] = [];
 
-    const completion = readOnly
+    const completion = frozenAnswer
       ? this.executeReadOnly(node, runtimes, abortController.signal)
       : this.executeTurnAsync(
           project,
@@ -1053,7 +1103,11 @@ export class SessionTreeService {
           frozen,
         );
 
-    this.activeRuns.set(nodeId, { abortController, steeringQueue, promise: completion });
+    this.activeRuns.set(nodeId, {
+      abortController,
+      steeringQueue: !frozenAnswer && selectedAgent?.provider !== "agy-acp" ? steeringQueue : undefined,
+      promise: completion,
+    });
     return { node, completion };
   }
 
@@ -1066,7 +1120,13 @@ export class SessionTreeService {
     const pair = input.discussion;
     if (!pair || !pair.agentAId || !pair.agentBId || pair.agentAId === pair.agentBId)
       throw new Error("请选择两个不同的模型连接。");
-    return [this.requireProfile(pair.agentAId), this.requireProfile(pair.agentBId)];
+    const a = this.requireProfile(pair.agentAId);
+    const b = this.requireProfile(pair.agentBId);
+    if (a.provider === b.provider && a.modelId === b.modelId &&
+        a.baseUrl.replace(/\/+$/, "") === b.baseUrl.replace(/\/+$/, "")) {
+      throw new Error("这两个连接指向同一个模型，请选择另一模型进行对照。");
+    }
+    return [a, b];
   }
   private checkChoices(sessionId: string, revisions: Record<string, number> | undefined) {
     for (const [id, expected] of Object.entries(revisions ?? {})) {
@@ -1108,11 +1168,10 @@ export class SessionTreeService {
     project: ProjectRecord,
     node: TurnNode,
     input: RunTurnInput,
-    readOnly: boolean,
+    frozenAnswer: boolean,
     runtime: LocalWindowsRuntime,
     participants: Participant[],
     runtimes: AgentModelRuntime[],
-    suffix?: string,
   ) {
     const mode = input.mode ?? "agent",
       sessionId = node.sessionId;
@@ -1124,7 +1183,13 @@ export class SessionTreeService {
       node.parentId,
       input.choiceOverrides,
     );
-    let prompt = [input.prompt, this.db.taskMaterials(sessionId)].filter(Boolean).join("\n\n");
+    const referencePolicy = new ZoneResolver(project.zonePolicy,
+      this.resolveEffectiveBranchOverrides(sessionId, node.parentId, node.zoneOverride));
+    if (!node.codeState) throw conflict("缺少本轮代码快照。");
+    const references = await resolveTurnReferences(input.references, runtime.shadowGit, node.codeState.preTreeHash, referencePolicy);
+    const taskMaterials = this.db.taskMaterials(sessionId);
+    let prompt = [input.prompt, taskMaterials,
+      ...references.map(r => "[本轮引用 " + r.label + "]\n" + r.content)].filter(Boolean).join("\n\n");
     if (mode === "review") {
       const target = input.reviewNodeId ?? node.parentId;
       if (!target || this.db.getTurnNode(target)?.sessionId !== sessionId)
@@ -1176,9 +1241,10 @@ export class SessionTreeService {
       node.parentId,
       node.zoneOverride,
     );
-    const tools = readOnly
+    const createTools = input.readOnly ? createReadOnlyTools : createRuntimeTools;
+    const tools = frozenAnswer
       ? []
-      : createRuntimeTools(runtime, () => ({ policy: project.zonePolicy, branchOverrides })).map(
+      : createTools(runtime, () => ({ policy: project.zonePolicy, branchOverrides })).map(
           (t) => t.declaration,
         );
     const { context } = await this.assembler.assemble(
@@ -1205,15 +1271,20 @@ export class SessionTreeService {
         workflow.preset.guide +
         "\n阶段：" +
         (workflow.preset.stages[workflow.stageIndex]?.name ?? "已完成");
-    if (readOnly) context.systemPrompt += "\n本轮仅根据所提供的材料回答，工具不可用。";
-    if (suffix && mode !== "discuss") context.systemPrompt += "\n职责：" + suffix;
+    if (mode === "discuss") context.systemPrompt += "\n两位模型使用相同的工程快照。初答阶段可用 list_files 查文件、grep_files 搜索内容、read_file 阅读文本行。问题涉及本地代码时，请先查证，注明路径和行号。交叉复核阶段依据共同材料和双方初答。";
+    else if (frozenAnswer) context.systemPrompt += "\n本轮仅根据所提供的材料回答，工具不可用。";
+    else if (input.readOnly) context.systemPrompt += "\n本轮只读。可搜索、读取工程文件并回答，不能写入文件或执行命令。";
     return {
       frozen: freezeInput(context, input.prompt, resultRefs, participants, runtimes, mode === "discuss", [
         ...node.contextManifest.injectedFiles.map(file => file.path),
         ...node.contextManifest.pinnedArtifacts,
+        ...references.map(r => r.label),
         ...(anchor ? [anchor.path + " L" + anchor.startLine + "–" + anchor.endLine] : []),
-      ]),
+      ], mode === "discuss" ? {
+        version: 1, tree: node.codeState.preTreeHash, policy: project.zonePolicy, overrides: branchOverrides ?? [],
+      } : undefined),
       anchor,
+      referenceLabels: references.length || taskMaterials ? references.map(r => r.label) : undefined,
     };
   }
   async retryTurn(sessionId: string, id: string) {
@@ -1242,8 +1313,11 @@ export class SessionTreeService {
       const frozen = this.discussions.input(sessionId, id);
       const participant = frozen.participants[0];
       if (!participant) throw conflict("缺少原模型版本，请新建一轮。");
-      const profile =
+      const currentProfile =
         participant.agentId === "default" ? undefined : this.requireProfile(participant.agentId);
+      const profile = currentProfile && participant.reasoningEffort
+        ? { ...currentProfile, reasoningEffort: participant.reasoningEffort }
+        : currentProfile;
       const rt =
         profile?.provider === "agy-acp"
           ? undefined
@@ -1285,7 +1359,8 @@ export class SessionTreeService {
       node.completedAt = undefined;
       this.db.updateTurnNode(node);
       this.emit({ type: "turn_started", sessionId, node });
-      const completion = node.contextManifest.turn.readOnly
+      const frozenAnswer = node.contextManifest.turn.mode !== "agent" || !!node.contextManifest.turn.anchor;
+      const completion = frozenAnswer
         ? this.executeReadOnly(node, [rt!], controller.signal)
         : this.executeTurnAsync(
             project,
@@ -1302,7 +1377,7 @@ export class SessionTreeService {
           );
       this.activeRuns.set(id, {
         abortController: controller,
-        steeringQueue: steering,
+        steeringQueue: !frozenAnswer && profile?.provider !== "agy-acp" ? steering : undefined,
         promise: completion,
       });
       return { node, completion };
@@ -1319,7 +1394,8 @@ export class SessionTreeService {
     if (this.db.getSession(sessionId)?.activeNodeId !== id) throw conflict("请先切换到该轮。");
     const rts = (["A", "B"] as const).map((slot) => {
       const p = state.participants[slot],
-        profile = this.requireProfile(p.agentId),
+        savedProfile = this.requireProfile(p.agentId),
+        profile = p.reasoningEffort ? { ...savedProfile, reasoningEffort: p.reasoningEffort } : savedProfile,
         rt = this.resolveAgentRuntime(profile, this.db.getDeepSeekSettings());
       if (identity(profile.id, profile.name, rt).configurationHash !== p.configurationHash)
         throw conflict("模型配置已变化，请重新发起讨论。");
@@ -1332,7 +1408,7 @@ export class SessionTreeService {
     this.db.updateTurnNode(node);
     this.emit({ type: "turn_started", sessionId, node });
     const completion = this.executeReadOnly(node, rts, controller.signal);
-    this.activeRuns.set(id, { abortController: controller, steeringQueue: [], promise: completion });
+    this.activeRuns.set(id, { abortController: controller, promise: completion });
     return { node, completion };
   }
   private async executeReadOnly(
@@ -1346,7 +1422,10 @@ export class SessionTreeService {
     try {
       const frozen = this.discussions.input(sessionId, node.id);
       if (meta.mode === "discuss") {
-        await this.discussions.run(node, { A: runtimes[0]!, B: runtimes[1]! }, signal);
+        const files = frozen.snapshot
+          ? new DiscussionFiles((await this.getTaskRuntime(sessionId)).shadowGit, frozen.snapshot)
+          : undefined;
+        await this.discussions.run(node, { A: runtimes[0]!, B: runtimes[1]! }, signal, files);
       } else {
         reply = await readOnlyAnswer(
           runtimes[0]!,
@@ -1559,7 +1638,8 @@ export class SessionTreeService {
   ): Promise<TurnNode> {
     try {
       const runtime = await this.getTaskRuntime(sessionId);
-      const availableTools = createRuntimeTools(runtime, () => ({
+      const createTools = node.contextManifest.turn?.readOnly ? createReadOnlyTools : createRuntimeTools;
+      const availableTools = createTools(runtime, () => ({
         policy: this.getProjectOrThrow(project.id).zonePolicy,
         branchOverrides,
       }));
@@ -1647,6 +1727,10 @@ export class SessionTreeService {
             if (steeringQueue.length === 0) return [];
             return steeringQueue.splice(0, steeringQueue.length);
           },
+          closeSteering: () => {
+            const active = this.activeRuns.get(node.id);
+            if (active) active.steeringQueue = undefined;
+          },
           callbacks,
         });
       }
@@ -1731,9 +1815,16 @@ export class SessionTreeService {
     return true;
   }
 
+  canSteer(nodeId: string): boolean {
+    const active = this.activeRuns.get(nodeId);
+    return !!active?.steeringQueue && !active.abortController.signal.aborted;
+  }
+
   steerTurn(nodeId: string, message: string): boolean {
     const active = this.activeRuns.get(nodeId);
-    if (!active || !message.trim()) return false;
+    if (!active?.steeringQueue || active.abortController.signal.aborted)
+      throw conflict("当前轮次已结束或不支持追加指令，可保留草稿发送给下一轮。");
+    if (typeof message !== "string" || !message.trim()) throw issue(400, "请输入要补充的指令。");
     active.steeringQueue.push(message.trim());
     return true;
   }
@@ -1862,6 +1953,26 @@ export class SessionTreeService {
       }
     }
     return runtime.listTree(project.zonePolicy, branchOverrides, includeHidden);
+  }
+
+  private referencePaths?: {tree: string; paths: Promise<string[]>};
+  async searchReferenceFiles(sessionId: string, nodeId: string, query: string) {
+    const node = this.db.getTurnNode(nodeId);
+    if (!node || node.sessionId !== sessionId) throw issue(404, "找不到引用来源轮次。");
+    const {project} = this.getSessionOrThrow(sessionId), tree = node.codeState?.postTreeHash;
+    if (!tree) throw issue(409, "这个节点没有可引用的代码快照。");
+    if (!this.referencePaths || this.referencePaths.tree !== tree) {
+      const paths = this.getRuntime(project).shadowGit.trackedPaths(tree);
+      this.referencePaths = {tree, paths};
+      void paths.catch(() => { if (this.referencePaths?.paths === paths) this.referencePaths = undefined; });
+    }
+    const resolver = new ZoneResolver(project.zonePolicy, this.resolveEffectiveBranchOverrides(sessionId, nodeId));
+    const needle = query.toLowerCase(), result = [];
+    for (const path of await this.referencePaths.paths) {
+      if (path.toLowerCase().includes(needle) && resolver.isSnapshotTracked(path)) result.push(path);
+      if (result.length === 40) break;
+    }
+    return result;
   }
 
   private async projectTaskRuntime(project: ProjectRecord, sessionId?: string) {

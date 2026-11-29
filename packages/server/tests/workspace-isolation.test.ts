@@ -6,6 +6,49 @@ import { LocalWindowsRuntime } from "@qharness/runtime-daemon";
 import { SessionTreeService } from "../src/session-tree-service.js";
 import { uuidv7 } from "../src/db.js";
 
+it("retries failed project imports without leaving records or duplicating baselines", async () => {
+  const temp = realpathSync(os.tmpdir());
+  const dir = mkdtempSync(path.join(temp, "qh-isolation-"));
+  const root = path.join(dir, "repo");
+  const dataDir = path.join(dir, "data");
+  mkdirSync(path.join(root, "src"), { recursive: true });
+  writeFileSync(path.join(root, "src", "code.cpp"), "int source;\n");
+
+  const service = new SessionTreeService({ dataDir });
+  try {
+    const runtime = new LocalWindowsRuntime(root, { dataDir });
+    const shadowDir = path.join(runtime.projectDataDir, "shadow.git");
+    const lockFile = path.join(shadowDir, "config.lock");
+    mkdirSync(shadowDir);
+    writeFileSync(lockFile, "");
+    await expect(service.createProject({ rootPath: root })).rejects.toThrow("git init failed");
+    expect(service.listProjects()).toHaveLength(0);
+    rmSync(lockFile);
+
+    const [first, second] = await Promise.all([
+      service.createProject({ rootPath: root }),
+      service.createProject({ rootPath: root }),
+    ]);
+    expect(first.project.id).toBe(second.project.id);
+    expect(first.nodes).toHaveLength(1);
+    expect(first.session.activeNodeId).toBe(second.session.activeNodeId);
+    expect(service.db.listSessions(first.project.id)).toHaveLength(1);
+
+    const legacySession = { ...first.session, id: uuidv7(), activeNodeId: null };
+    service.db.insertSession(legacySession);
+    service.db.updateProjectActiveSession(first.project.id, legacySession.id);
+    const recovered = await service.createProject({ rootPath: root });
+    expect(recovered.session.id).toBe(legacySession.id);
+    expect(recovered.nodes).toHaveLength(1);
+    expect(recovered.session.activeNodeId).toBe(recovered.nodes[0]!.id);
+    expect(service.getSessionTree(legacySession.id).nodes).toHaveLength(1);
+  } finally {
+    service.close();
+    if (path.dirname(realpathSync(dir)) === temp && path.basename(dir).startsWith("qh-isolation-"))
+      rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("materializes historical task trees, preserves manual edits across restart and recovers a missing legacy baseline explicitly", async () => {
   const temp = realpathSync(os.tmpdir());
   const dir = mkdtempSync(path.join(temp, "qh-isolation-"));

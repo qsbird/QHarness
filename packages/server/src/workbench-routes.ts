@@ -18,7 +18,12 @@ export async function workbenchRoute(service:SessionTreeService,store:WorkbenchS
     const opened = typeof sessionId === "string" && service.db.getSession(sessionId);
     if (!opened || opened.projectId !== id) throw issue(404, "工程中找不到这个任务");
     service.db.updateProjectActiveSession(id, opened.id);
+    service.db.db.prepare("UPDATE sessions SET last_opened_at=? WHERE id=?").run(Date.now(), opened.id);
     return result({sessionId: opened.id});
+  }
+  if (method === "GET" && resource === "projects" && action === "task-summaries") {
+    service.getProjectOrThrow(id);
+    return result({sessions: store.taskSummaries(id)});
   }
   if(method==="GET" && (resource==="runs"||resource==="operations")){
     const sql=resource==="runs"?"SELECT session_id FROM candidate_runs WHERE id=?":"SELECT session_id FROM workspace_operations WHERE id=?";
@@ -45,6 +50,13 @@ export async function workbenchRoute(service:SessionTreeService,store:WorkbenchS
     if(!n||n.sessionId!==id)throw issue(404,"任务中不存在该轮次");return n;
   };
   if(method==="GET"){
+    if(action==="reference-files")return result({paths:await service.searchReferenceFiles(id,url.searchParams.get("node")??"",url.searchParams.get("q")??"")});
+    if(action==="materials")return result({materials:store.materials(id)});
+    if(action==="materials/content"){
+      const item=service.db.db.prepare("SELECT contents FROM wb_attachments WHERE session_id=? AND name=? AND hash=?").get(id,url.searchParams.get("name"),url.searchParams.get("hash"));
+      if(!item)throw issue(404,"找不到该版本的任务资料。");
+      return result({content:item.contents});
+    }
     if(action==="attachments")return result({attachments:service.db.db.prepare("SELECT name,hash,added_at FROM wb_attachments WHERE session_id=? ORDER BY added_at").all(id)});
     if(action==="candidate-runs")return result({runs:service.listCandidateRuns(id)});
     if(action==="events"){
@@ -55,7 +67,9 @@ export async function workbenchRoute(service:SessionTreeService,store:WorkbenchS
     if(action==="tree"){
       const snapshot=service.getSessionTree(id);
       const streams=Object.fromEntries(snapshot.nodes.filter(n=>n.status==="running").map(n=>[n.id,store.partial(id,n.id)]));
-      return result({...snapshot,eventSeq:store.cursor(id),streams});
+      const running = snapshot.nodes.find(node => node.status === "running");
+      const activity = running ? store.turnActivity(id, running.id) : undefined;
+      return result({...snapshot,eventSeq:store.cursor(id),streams,activity,canSteer:!!running && service.canSteer(running.id)});
     }
     if(action==="transcript"){
       const limit=Math.min(100,Number(url.searchParams.get("limit")??30));
@@ -75,13 +89,20 @@ export async function workbenchRoute(service:SessionTreeService,store:WorkbenchS
     if(path[0]==="operations"||path[2]==="file")return handleOperationRoute(service.operations,id,action,method,url,{});
     return;
   }
-  if(!["turns","checkout","fork","workflow","operations","baseline","multi-agent","decisions","attachments"].includes(path[0]??""))return;
+  if(!["turns","checkout","fork","workflow","operations","baseline","multi-agent","decisions","attachments","reply-model"].includes(path[0]??""))return;
   const body=await readBody();
   return store.mutate(id,method+" "+action,body,async()=>{
+    if(method==="PUT" && action==="reply-model"){
+      const connection = body.agentId;
+      if (connection !== null && (typeof connection !== "string" || !service.db.listAgentProfiles().some(a => a.id === connection && a.enabled)))
+        throw issue(400, "请选择已启用的模型连接。");
+      return result({session:service.db.setReplyModel(id,connection)});
+    }
     const interrupted=service.operations.interrupted(id);
     if(interrupted && action!=="operations/"+interrupted+"/apply")throw issue(409,"需要先恢复未完成的操作 "+interrupted);
     if(method==="PATCH"&&action==="workflow")return result({session:store.workflow(id,body)});
     if(method==="POST"&&action==="attachments")return result(store.attach(id,body.name,body.content),201);
+    if(method==="DELETE"&&action==="attachments")return result(store.detach(id,body.name,body.hash));
     if(method==="POST"&&(action==="turns"||action==="multi-agent")){
       const latest=service.db.getSession(id)!;
       if("parentId" in body && body.parentId!==latest.activeNodeId)throw issue(409,"发送起点已变化，请切换或分叉");

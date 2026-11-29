@@ -141,8 +141,12 @@ export class ContextAssembler {
         if (records.length > 0) {
           let blockChars = 0;
           const nodeStaleFiles: string[] = [];
+          const materialMessage = node.contextManifest.turn?.referenceLabels
+            ? records.find(record => record.role === "user") : undefined;
           for (const rec of records) {
             const cloned = structuredClone(rec.payload) as Message;
+            // Re-attach current task materials separately. Per-turn attachments stay in that turn's frozen input.
+            if (rec === materialMessage && cloned.role === "user") cloned.content = node.userPrompt;
             if (cloned.role === "toolResult") {
               const stalePath = await this.projectStaleToolResult(
                 cloned,

@@ -1,4 +1,4 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeftRight,
   Braces,
@@ -15,21 +15,8 @@ import {
 import type { FileDiffEntry } from "@qharness/shared";
 import { answersFor, parsePatch, rangeFrom, type Anchor, type Choice, type Discussion } from "./model";
 
-export function RichText({ text }: { text: string }) {
-  return (
-    <>
-      {text.split(/(std::[A-Za-z_:]+(?:<int>)?|checked_div|DivError|\bint\b|−1)/g).map((part, i) =>
-        i % 2 ? (
-          <code className="inline-code" key={i}>
-            {part}
-          </code>
-        ) : (
-          part
-        ),
-      )}
-    </>
-  );
-}
+import { RichText } from "./MarkdownReply";
+
 function Syntax({ line }: { line: string }) {
   const parts = line.split(
     /(\/\/.*|#\s*\w+|<\w+>|"(?:[^"\\]|\\.)*"|\b(?:if|return|else|int|class|enum|const|bool|void|std|nullopt|numeric_limits|optional|checked_div|min)\b|\b\d+\b)/g,
@@ -63,6 +50,8 @@ interface DiffProps {
   anchor: Anchor | null;
   onPick?: (anchor: Anchor) => void;
   onReview?: () => void;
+  onWriteback?: () => void;
+  locationAnchor?: Anchor | null;
   heading?: string;
   discussions?: { id: string; anchor: Anchor }[];
   onInspect?: (id: string) => void;
@@ -73,21 +62,40 @@ export function Diffs({
   anchor,
   onPick,
   onReview,
+  onWriteback,
+  locationAnchor,
   discussions = [],
   onInspect,
   heading = "本轮改动",
 }: DiffProps) {
   const [closed, setClosed] = useState<string[]>([]);
+  const root = useRef<HTMLElement>(null);
+  const located = useRef<HTMLButtonElement & HTMLDivElement>(null);
+  const [file, setFile] = useState("");
+  useEffect(() => {
+    if (!locationAnchor || !patches.some(p => p.path === locationAnchor.path)) return;
+    setClosed(prev => prev.includes(locationAnchor.path) ? prev.filter(p => p !== locationAnchor.path) : prev);
+    const frame = requestAnimationFrame(() => located.current?.scrollIntoView({block:"center"}));
+    return () => cancelAnimationFrame(frame);
+  }, [locationAnchor, patches]);
+  function goToFile(path: string) {
+    setFile(path);
+    setClosed(prev => prev.filter(p => p !== path));
+    const target = Array.from(root.current?.querySelectorAll<HTMLElement>("[data-diff-path]") ?? []).find(el => el.dataset.diffPath === path);
+    target?.scrollIntoView({block:"start"});
+    target?.querySelector("button")?.focus({preventScroll:true});
+  }
   const Row = onPick ? "button" : "div";
   if (!patches.length)
     return (
       <div className="empty-diff">
         <GitCompareArrows size={19} />
         这一轮没有文件改动
+        {onWriteback && <button className="quiet-link" onClick={onWriteback}>预览写回工程</button>}
       </div>
     );
   return (
-    <section className="diff-section" aria-label={heading}>
+    <section ref={root} className="diff-section" aria-label={heading}>
       <div className="section-caption">
         <div>
           <GitCompareArrows size={16} />
@@ -101,13 +109,20 @@ export function Diffs({
           </button>
         )}
       </div>
+      {(patches.length > 1 || onWriteback) && <div className="diff-navigation">
+        {patches.length > 1 && <select aria-label="定位变更文件" value={file} onChange={e => goToFile(e.target.value)}>
+          <option disabled value="">定位文件…</option>
+          {patches.map(f => <option key={f.path} value={f.path}>{f.path}</option>)}
+        </select>}
+        {onWriteback && <button className="quiet-link" onClick={onWriteback}>预览写回工程</button>}
+      </div>}
       {patches.map((file) => {
         const folded = closed.includes(file.path),
           rows = parsePatch(file.patch);
         const name = file.path.split("/").pop(),
           folder = file.path.slice(0, file.path.length - (name?.length ?? 0));
         return (
-          <article className="diff-file" key={file.path}>
+          <article className="diff-file" key={file.path} data-diff-path={file.path}>
             <button
               className="file-heading"
               aria-expanded={!folded}
@@ -142,6 +157,9 @@ export function Diffs({
                         num !== undefined &&
                         num >= anchor.start &&
                         num <= anchor.end;
+                      const line = locationAnchor?.side === "old" ? r.old : r.next;
+                      const atLocation = locationAnchor?.path === file.path && line !== undefined &&
+                        line >= locationAnchor.start && line <= locationAnchor.end;
                       const related = discussions.filter(
                         ({ anchor: a }) =>
                           a.path === file.path && a.start === (a.side === "old" ? r.old : r.next),
@@ -150,10 +168,11 @@ export function Diffs({
                         <Fragment key={i}>
                           {i > 0 && rows[i - 1]?.hunk !== r.hunk && <div className="hunk-gap">···</div>}
                           <Row
+                            ref={atLocation && line === locationAnchor?.start ? located : undefined}
                             className={
                               "code-row " +
                               (r.kind === "+" ? "added" : r.kind === "-" ? "removed" : "context") +
-                              (selected ? " picked" : "")
+                              (selected || atLocation ? " picked" : "")
                             }
                             title={onPick ? "点击选择这一行，Shift 点击选择行段" : undefined}
                             aria-label={
@@ -257,9 +276,9 @@ export function DiscussCard({
             {(["A", "B"] as const).map((s) => (
               <article key={s} className={"answer " + (d.choice?.includes(s) ? "accepted" : "")}>
                 <span className={"model-letter side-" + s}>{s}</span>
-                <small>模型 {s}</small>
+                <small>演示答复 {s}</small>
                 <h4>{answers[s].title}</h4>
-                <p>{answers[s].answer}</p>
+                <RichText text={answers[s].answer} />
                 <p className="model-note">
                   <ArrowLeftRight size={12} />
                   {answers[s].note}
@@ -267,7 +286,7 @@ export function DiscussCard({
                 {showOriginal && (
                   <div className="original">
                     <strong>独立初答</strong>
-                    <p>{answers[s].first}</p>
+                    <RichText text={answers[s].first} />
                   </div>
                 )}
               </article>

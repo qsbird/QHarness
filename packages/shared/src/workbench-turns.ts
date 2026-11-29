@@ -1,5 +1,10 @@
+import type { CodexReasoningEffort } from "./multi-agent.js";
+
 export type WorkbenchTurnMode = "agent" | "review" | "edit_proposal" | "discuss";
 export type DiscussionSlot = "A" | "B";
+export type TurnReference =
+  | { kind: "file"; path: string; blobHash: string; startLine?: number; endLine?: number }
+  | { kind: "text"; name: string; content: string };
 export type DiscussionChoice = DiscussionSlot | "A+B" | null;
 export type DiscussionPhase = "draft" | "cross" | "ready" | "failed" | "stopped" | "unknown";
 export interface TurnAnchor {
@@ -17,6 +22,8 @@ export interface ResultSelection {
   resultRefs: string[];
 }
 export interface WorkbenchTurnMetadata {
+  /** File/log labels from this submission; the exact bytes live in the frozen input. */
+  referenceLabels?: string[];
   mode: WorkbenchTurnMode;
   readOnly: boolean;
   inputId: string;
@@ -35,6 +42,7 @@ export interface Participant {
   modelId: string;
   configurationHash: string;
   reasoning: boolean;
+  reasoningEffort?: CodexReasoningEffort;
   contextWindow: number;
   maxTokens: number;
 }

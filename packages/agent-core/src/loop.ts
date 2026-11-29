@@ -49,6 +49,7 @@ export interface RunQAgentTurnOptions {
   signal?: AbortSignal;
   maxSteps?: number;
   pullSteeringMessages?: () => string[];
+  closeSteering?: () => void;
   callbacks?: LoopCallbacks;
 }
 
@@ -98,10 +99,10 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
   let errorMessage: string | undefined;
   let reachedMaxSteps = false;
 
-  const invokeAssistantStep = async (): Promise<AssistantMessage> => {
+  const invokeAssistantStep = async (allowTools = true): Promise<AssistantMessage> => {
     const reqContext: Context = {
       systemPrompt: options.initialContext.systemPrompt,
-      tools: declarations,
+      tools: allowTools ? declarations : [],
       messages: workingMessages,
     };
 
@@ -144,16 +145,7 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
     return assistantMsg;
   };
 
-  for (let step = 0; maxSteps === 0 || step < maxSteps; step++) {
-    if (options.signal?.aborted) {
-      status = "aborted";
-      errorMessage = "Aborted by user";
-      break;
-    }
-
-    options.callbacks?.onStepStart?.(step + 1, maxSteps);
-
-    // Drain any mid-turn steering messages between steps
+  const includeSteering = () => {
     const steering = options.pullSteeringMessages?.() ?? [];
     for (const steerText of steering) {
       const steerMsg: UserMessage = {
@@ -164,6 +156,16 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
       workingMessages.push(steerMsg);
       record({ role: "user", payload: steerMsg });
     }
+    return steering.length;
+  };
+  for (let step = 0; maxSteps === 0 || step < maxSteps; step++) {
+    if (options.signal?.aborted) {
+      status = "aborted";
+      errorMessage = "Aborted by user";
+      break;
+    }
+    options.callbacks?.onStepStart?.(step + 1, maxSteps);
+    includeSteering();
 
     const assistantMsg = await invokeAssistantStep();
 
@@ -180,7 +182,9 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
     }
 
     const toolCalls = assistantMsg.content.filter((b) => b.type === "toolCall");
-    if (toolCalls.length === 0) {
+    // A user can add a request while the model is writing its final answer.
+    if (toolCalls.length === 0 && includeSteering() === 0) {
+      options.closeSteering?.();
       break;
     }
 
@@ -268,6 +272,8 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
         break;
       }
 
+      options.closeSteering?.();
+      includeSteering();
       const wrapUpNotice: UserMessage = {
         role: "user",
         content: `[System Notice]: Reached the configured maxSteps limit (${maxSteps}). Tools are disabled for this final response. Do NOT call any tools; briefly summarize what was completed, current status, and next steps.`,
@@ -276,7 +282,8 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
       workingMessages.push(wrapUpNotice);
       record({ role: "user", payload: wrapUpNotice });
 
-      const wrapUpMsg = await invokeAssistantStep();
+      options.callbacks?.onStepStart?.(step + 2, maxSteps);
+      const wrapUpMsg = await invokeAssistantStep(false);
       if (wrapUpMsg.stopReason === "aborted" || options.signal?.aborted) {
         status = "aborted";
         errorMessage = wrapUpMsg.errorMessage || "Turn aborted";
@@ -305,6 +312,12 @@ export async function runQAgentTurn(options: RunQAgentTurnOptions): Promise<RunQ
 
       reachedMaxSteps = true;
     }
+  }
+
+  options.closeSteering?.();
+  if (status === "completed" && !lastAssistantText.trim()) {
+    status = "failed";
+    errorMessage = "模型已结束本轮，但未返回文字答复。";
   }
 
   const userPromptRaw =

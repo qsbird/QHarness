@@ -12,7 +12,9 @@ try {
   await cp(path.join(root,"packages/cli/bin"),path.join(staging,"bin"),{recursive:true});
   await cp(path.join(root,"packages/cli/src"),path.join(staging,"src"),{recursive:true});
   await cp(path.join(root,"apps/web/dist"),path.join(staging,"web"),{recursive:true});
-  const external=["ws","@earendil-works/pi-ai"];
+  await mkdir(path.join(staging,"scripts"),{recursive:true});
+  await cp(path.join(root,"packages/server/scripts/document-parser.mjs"),path.join(staging,"scripts/document-parser.mjs"));
+  const external=["ws","@earendil-works/pi-ai","htmlparser2","postal-mime","saxes","word-extractor","yauzl"];
   await build({entryPoints:[path.join(root,"packages/server/src/index.ts")],outfile:path.join(staging,"server/index.mjs"),platform:"node",target:"node24",bundle:true,format:"esm",external});
   const lock=JSON.parse(await readFile(path.join(root,"package-lock.json"),"utf8"));
   const dependencies=Object.fromEntries(external.map(name=>[name,lock.packages["node_modules/"+name].version]));

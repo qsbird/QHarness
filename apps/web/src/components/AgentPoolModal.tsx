@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronDown, Plus } from "lucide-react";
+import { isCodexReasoningEffort } from "@qharness/shared";
 import type {
   AgentProfile,
   AgentProviderKind,
-  AgentRole,
   CliToolAvailability,
   CodexModelListResponse,
   CodexModelOption,
+  CodexReasoningEffort,
   CreateAgentProfileInput,
   OAuthProviderStatus,
   UpdateAgentProfileInput,
@@ -75,21 +77,40 @@ const INITIAL_CODEX_MODELS: CodexModelOption[] = [
   { id: "gpt-5.6-luna", name: "GPT-5.6 Luna", contextWindow: 272_000, maxTokens: 128_000, reasoning: true, source: "catalog" },
 ];
 
-const ALL_ROLES: Array<{ id: AgentRole; label: string }> = [
-  { id: "analyst", label: "需求分析" },
-  { id: "developer", label: "功能开发" },
-  { id: "reviewer", label: "代码 Review" },
-  { id: "arbiter", label: "共识仲裁" },
-];
-
 export function AgentPoolModal(props: AgentPoolModalProps) {
+  return (
+    <div className="modal-backdrop" onClick={props.onClose}>
+      <div className="modal-card" style={{ width: "min(920px, 95vw)" }} onClick={e => e.stopPropagation()}>
+        <div className="node-row">
+          <strong>模型连接</strong>
+          <button className="btn" onClick={props.onClose}>关闭</button>
+        </div>
+        <AgentPoolEditor {...props} />
+      </div>
+    </div>
+  );
+}
+
+export function AgentPoolEditor(props: Omit<AgentPoolModalProps, "onClose">) {
+  const [formOpen, setFormOpen] = useState(false);
+  const [subscriptionsOpen, setSubscriptionsOpen] = useState(false);
+  const [error, setError] = useState("");
+  const reportError = (error: unknown) => setError(error instanceof Error ? error.message : String(error));
+  const updateLogin = async (action: () => Promise<void>) => {
+    setError("");
+    setBusy(true);
+    try { await action(); } catch (error) { reportError(error); } finally { setBusy(false); }
+  };
   const [diagnostics,setDiagnostics]=useState<Record<string,string>>({});
   async function testConnection(id:string) {
     setDiagnostics(prev=>({...prev,[id]:"测试中…"}));
     try{
-      const result=await req<{elapsedMs:number}>("/api/agents/"+encodeURIComponent(id)+"/test",{method:"POST"});
-      setDiagnostics(prev=>({...prev,[id]:"已连接 · "+(result.elapsedMs/1000).toFixed(1)+" 秒"}));
+      await req("/api/agents/"+encodeURIComponent(id)+"/test",{method:"POST"});
+      setDiagnostics(prev=>({...prev,[id]:""}));
     }catch(error){setDiagnostics(prev=>({...prev,[id]:(error as Error).message}));}
+    try {
+      await props.onRefreshAgents();
+    } catch(error) {reportError(error);}
   }
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -100,45 +121,50 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
   const [cliArgsText, setCliArgsText] = useState("acp");
   const [apiKey, setApiKey] = useState("");
   const [thinkingEnabled, setThinkingEnabled] = useState(true);
+  const [reasoningEffort, setReasoningEffort] = useState<CodexReasoningEffort>();
   const [maxSteps, setMaxSteps] = useState(0);
-  const [weight, setWeight] = useState(1.0);
-  const [roles, setRoles] = useState<AgentRole[]>(["analyst", "reviewer"]);
-  const [suffix, setSuffix] = useState("");
   const [busy, setBusy] = useState(false);
 
   const [codexStatus, setCodexStatus] = useState<OAuthProviderStatus | null>(null);
   const [codexModelList, setCodexModelList] = useState<CodexModelListResponse | null>(null);
+  const [codexModelChoice, setCodexModelChoice] = useState("");
+  const [codexModelsError, setCodexModelsError] = useState("");
+  const codexModelsRequest = useRef(0);
   const [loadingCodexModels, setLoadingCodexModels] = useState(false);
   const [showLegacyCodexModels, setShowLegacyCodexModels] = useState(false);
   const [cliTools, setCliTools] = useState<CliToolAvailability[]>([]);
   const [manualCodeInput, setManualCodeInput] = useState("");
   const [oauthMsg, setOauthMsg] = useState<string | null>(null);
 
-  const { onRefreshAgents } = props;
+  const onRefreshAgents = useRef(props.onRefreshAgents);
+  onRefreshAgents.current = props.onRefreshAgents;
 
   const refreshSubscriptionStatus = useCallback(async () => {
     try {
-      const [oauthRes, cliRes] = await Promise.all([api.getOAuthStatus(), api.getCliStatus()]);
+      const oauthRes = await api.getOAuthStatus();
       const codex = oauthRes.providers.find((p) => p.providerId === "openai-codex") ?? null;
       setCodexStatus(codex);
-      setCliTools(cliRes.tools);
       if (codex?.activeLogin?.status === "completed") {
-        await onRefreshAgents();
+        await onRefreshAgents.current();
       }
     } catch {
       // ignore transient status errors
     }
-  }, [onRefreshAgents]);
+  }, []);
 
   const refreshCodexModels = useCallback(async (forceRefresh = false) => {
+    const request = ++codexModelsRequest.current;
     setLoadingCodexModels(true);
+    setCodexModelsError("");
     try {
       const res = await api.getCodexModels(forceRefresh);
-      setCodexModelList(res);
-    } catch {
-      // ignore transient errors and retain fallback list
+      if (request === codexModelsRequest.current) setCodexModelList(res);
+    } catch (error) {
+      if (request === codexModelsRequest.current) {
+        setCodexModelsError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setLoadingCodexModels(false);
+      if (request === codexModelsRequest.current) setLoadingCodexModels(false);
     }
   }, []);
 
@@ -146,10 +172,17 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
     void refreshSubscriptionStatus();
   }, [refreshSubscriptionStatus]);
 
-  const codexConnected = Boolean(codexStatus?.connected);
   useEffect(() => {
-    void refreshCodexModels(false);
-  }, [codexConnected, refreshCodexModels]);
+    if (!subscriptionsOpen) return;
+    void api.getCliStatus().then(result => setCliTools(result.tools)).catch(() => {});
+  }, [subscriptionsOpen]);
+
+  const codexConnected = Boolean(codexStatus?.connected);
+  const editingCodex = formOpen && provider === "openai-codex";
+  useEffect(() => {
+    if (codexConnected || editingCodex) void refreshCodexModels();
+    return () => { codexModelsRequest.current++; };
+  }, [codexConnected, editingCodex, refreshCodexModels]);
 
   useEffect(() => {
     const st = codexStatus?.activeLogin?.status;
@@ -170,15 +203,15 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
     setCliArgsText("acp");
     setApiKey("");
     setThinkingEnabled(true);
+    setReasoningEffort(undefined);
     setMaxSteps(0);
-    setWeight(1.0);
-    setRoles(["analyst", "reviewer"]);
-    setSuffix("");
   };
 
   const loadForEdit = (agent: AgentProfile) => {
+    setFormOpen(true);
+    setError("");
     setEditingId(agent.id);
-    setName(agent.name);
+    setName(agent.name === agent.modelId ? "" : agent.name);
     setProvider(agent.provider);
     setBaseUrl(agent.baseUrl);
     setModelId(agent.modelId);
@@ -186,35 +219,43 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
     setCliArgsText(agent.cliArgs?.join(" ") || "acp");
     setApiKey("");
     setThinkingEnabled(agent.thinkingEnabled);
+    setReasoningEffort(agent.reasoningEffort);
     setMaxSteps(agent.maxSteps ?? 0);
-    setWeight(agent.weight);
-    setRoles(agent.roles);
-    setSuffix(agent.systemPromptSuffix ?? "");
   };
 
-  const toggleRole = (role: AgentRole) => {
-    setRoles((prev) =>
-      prev.includes(role) ? prev.filter((r) => r !== role) : [...prev, role],
-    );
-  };
+  const codexModels = codexModelList?.models ?? [];
+  const editEfforts = [...codexModels, ...(codexModelList?.legacyModels ?? [])]
+    .find(model => model.id === modelId.trim())?.reasoningEfforts ?? [];
+  const editedEffort = reasoningEffort && editEfforts.includes(reasoningEffort) ? reasoningEffort : undefined;
+  const selectedCodexModel = codexModels.find(model => model.id === codexModelChoice)
+    ?? codexModels.find(model => model.id === codexModelList?.defaultModelId)
+    ?? codexModels[0];
+  const savedCodexConnections = props.agents.filter(agent =>
+    agent.provider === "openai-codex" && agent.modelId === selectedCodexModel?.id,
+  );
+  const savedCodexConnection = savedCodexConnections.find(agent => agent.enabled) ?? savedCodexConnections[0];
 
-  const handleQuickAddCodex = async () => {
+  const addSelectedCodexModel = async () => {
+    if (!selectedCodexModel || savedCodexConnection?.enabled) return;
+    setError("");
     setBusy(true);
     try {
+      if (savedCodexConnection) {
+        await props.onUpdateAgent(savedCodexConnection.id, { enabled: true });
+        return;
+      }
       await props.onCreateAgent({
-        name: "Codex 订阅开发工程师",
+        name: selectedCodexModel.id,
         enabled: true,
         provider: "openai-codex",
         apiKey: "",
         baseUrl: PROVIDER_PRESETS["openai-codex"].baseUrl,
-        modelId:
-          codexModelList?.defaultModelId || PROVIDER_PRESETS["openai-codex"].defaultModel,
+        modelId: selectedCodexModel.id,
         thinkingEnabled: true,
         maxSteps: 0,
-        roles: ["developer", "reviewer"],
-        weight: 1.2,
-        systemPromptSuffix: "使用 ChatGPT Plus/Pro 订阅算力负责实现与深度 Code Review。",
       });
+    } catch (error) {
+      reportError(error);
     } finally {
       setBusy(false);
     }
@@ -224,7 +265,7 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
     setBusy(true);
     try {
       await props.onCreateAgent({
-        name: "Gemini 订阅 Agent (agy)",
+        name: "Antigravity CLI",
         enabled: true,
         provider: "agy-acp",
         apiKey: "",
@@ -234,10 +275,9 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
         cliArgs: ["acp"],
         thinkingEnabled: true,
         maxSteps: 0,
-        roles: ["analyst", "reviewer"],
-        weight: 1.2,
-        systemPromptSuffix: "通过本机 Antigravity CLI 订阅视角独立分析需求、核查代码并给出客观 Review。",
       });
+    } catch (error) {
+      reportError(error);
     } finally {
       setBusy(false);
     }
@@ -246,202 +286,45 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
   const agyInfo = cliTools.find((t) => t.name === "agy");
 
   return (
-    <div className="modal-backdrop" onClick={props.onClose}>
-      <div
-        className="modal-card"
-        style={{ width: "min(920px, 95vw)" }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <strong>多 Agent 池配置（异构模型 + Codex / Gemini 订阅接入）</strong>
-          <button className="btn btn-xs" onClick={props.onClose}>
-            关闭
-          </button>
-        </div>
-
-        <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          {/* Subscription status cards */}
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-            <div className="context-box" style={{ marginBottom: 0 }}>
-              <div className="node-row">
-                <strong>OpenAI Codex 订阅 (ChatGPT Plus/Pro)</strong>
-                <span
-                  className={`badge ${codexStatus?.connected ? "badge-workspace" : "badge-scratch"}`}
-                >
-                  {codexStatus?.connected
-                    ? `已登录 · ${codexStatus.accountId?.slice(0, 10) ?? "OAuth"}`
-                    : "未登录"}
-                </span>
-              </div>
-
-              <div className="node-actions" style={{ marginTop: 6 }}>
-                <button
-                  className="btn btn-xs btn-primary"
-                  onClick={async () => {
-                    setOauthMsg(null);
-                    const res = await api.startOAuthLogin("openai-codex", "browser");
-                    setCodexStatus(res.status);
-                  }}
-                >
-                  浏览器 OAuth 登录
-                </button>
-                <button
-                  className="btn btn-xs"
-                  onClick={async () => {
-                    setOauthMsg(null);
-                    const res = await api.startOAuthLogin("openai-codex", "device_code");
-                    setCodexStatus(res.status);
-                  }}
-                >
-                  设备码登录
-                </button>
-                {codexStatus?.connected && (
-                  <button
-                    className="btn btn-xs btn-danger"
-                    onClick={async () => {
-                      const res = await api.logoutOAuth("openai-codex");
-                      setCodexStatus(res.status);
-                      await props.onRefreshAgents();
-                    }}
-                  >
-                    退出登录
-                  </button>
-                )}
-              </div>
-
-              {codexStatus?.activeLogin &&
-                (codexStatus.activeLogin.status === "waiting_auth" ||
-                  codexStatus.activeLogin.status === "starting" ||
-                  codexStatus.activeLogin.status === "failed") && (
-                  <div
-                    style={{
-                      marginTop: 8,
-                      paddingTop: 6,
-                      borderTop: "1px solid var(--border)",
-                      fontSize: 11,
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 4,
-                    }}
-                  >
-                    {codexStatus.activeLogin.authUrl && (
-                      <div>
-                        请在浏览器授权：{" "}
-                        <a
-                          href={codexStatus.activeLogin.authUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          style={{ color: "var(--accent)" }}
-                        >
-                          点击打开 OpenAI 授权页面
-                        </a>
-                      </div>
-                    )}
-                    {codexStatus.activeLogin.userCode && (
-                      <div>
-                        打开{" "}
-                        <a
-                          href={codexStatus.activeLogin.verificationUri}
-                          target="_blank"
-                          rel="noreferrer"
-                          style={{ color: "var(--accent)" }}
-                        >
-                          {codexStatus.activeLogin.verificationUri}
-                        </a>{" "}
-                        并输入设备码：{" "}
-                        <strong style={{ color: "var(--workspace)", fontSize: 13 }}>
-                          {codexStatus.activeLogin.userCode}
-                        </strong>
-                      </div>
-                    )}
-                    {codexStatus.activeLogin.needsManualCode && (
-                      <div style={{ display: "flex", gap: 4 }}>
-                        <input
-                          className="input"
-                          style={{ flex: 1, fontSize: 11 }}
-                          value={manualCodeInput}
-                          onChange={(e) => setManualCodeInput(e.target.value)}
-                          placeholder="若 1455 端口被占用，请粘贴浏览器回调 URL 或授权码"
-                        />
-                        <button
-                          className="btn btn-xs btn-primary"
-                          onClick={async () => {
-                            const res = await api.submitOAuthCode("openai-codex", manualCodeInput);
-                            if (res.accepted) {
-                              setManualCodeInput("");
-                              setOauthMsg("已提交授权码，正在交换 Token...");
-                              await refreshSubscriptionStatus();
-                            }
-                          }}
-                        >
-                          提交
-                        </button>
-                      </div>
-                    )}
-                    {codexStatus.activeLogin.error && (
-                      <div style={{ color: "var(--danger)" }}>{codexStatus.activeLogin.error}</div>
-                    )}
-                    {(codexStatus.activeLogin.status === "waiting_auth" ||
-                      codexStatus.activeLogin.status === "starting") && (
-                      <div>
-                        <button
-                          className="btn btn-xs"
-                          onClick={async () => {
-                            await api.cancelOAuthLogin("openai-codex");
-                            await refreshSubscriptionStatus();
-                          }}
-                        >
-                          取消登录流程
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-              {oauthMsg && <div style={{ color: "var(--workspace)", fontSize: 11, marginTop: 4 }}>{oauthMsg}</div>}
-            </div>
-
-            <div className="context-box" style={{ marginBottom: 0 }}>
-              <div className="node-row">
-                <strong>Antigravity CLI · Gemini 订阅 (agy acp)</strong>
-                <span
-                  className={`badge ${agyInfo?.installed ? "badge-workspace" : "badge-danger"}`}
-                >
-                  {agyInfo?.installed ? "已检测到 agy" : "未检测到 agy"}
-                </span>
-              </div>
-              <div style={{ color: "var(--muted)", fontSize: 11, marginTop: 6, lineHeight: 1.45 }}>
-                {agyInfo?.resolvedPath ? (
-                  <div>
-                    路径：<code>{agyInfo.resolvedPath}</code>
-                  </div>
-                ) : (
-                  <div>未在 PATH 中找到 agy，可自定义 CLI 绝对路径。</div>
-                )}
-                <div style={{ marginTop: 3 }}>
-                  通过官方 ACP stdio 协议直接复用本机 <code>agy</code> 登录态（Google AI Pro /
-                  Ultra）。如尚未登录，请在终端执行 <code>agy acp --login</code>。
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+    <div className="model-pool-editor">
+      {error && <p className="model-error" role="alert">{error}</p>}
+            {!formOpen && <div className="model-profile-list">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
-                <span style={{ fontWeight: 600 }}>已注册 Agent ({props.agents.length})</span>
+                <strong>模型连接 <small>{props.agents.length}</small></strong>
                 <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                  <button className="btn btn-xs" disabled={busy} onClick={() => void handleQuickAddCodex()}>
-                    + Codex 订阅
-                  </button>
-                  <button className="btn btn-xs" disabled={busy} onClick={() => void handleQuickAddAgy()}>
-                    + Gemini (agy)
-                  </button>
-                  <button className="btn btn-xs" onClick={resetForm}>
-                    + 空白新建
+                  <button className="btn btn-xs btn-primary" onClick={() => { resetForm(); setError(""); setFormOpen(true); }}>
+                    <Plus size={13} /> 新建连接
                   </button>
                 </div>
               </div>
 
+              {codexConnected && (
+                <div className="node-card codex-model-picker">
+                  <label>
+                    <strong>Codex 订阅模型</strong>
+                    <select value={selectedCodexModel?.id ?? ""}
+                      disabled={busy || loadingCodexModels || !selectedCodexModel}
+                      onChange={event => setCodexModelChoice(event.target.value)}>
+                      {!selectedCodexModel && <option value="">{loadingCodexModels ? "正在同步模型…" : "暂无可选模型"}</option>}
+                      {codexModels.map(model => <option key={model.id} value={model.id}>{model.id}</option>)}
+                    </select>
+                  </label>
+                  <div className="node-actions">
+                    <button className="btn btn-primary" type="button"
+                      disabled={busy || loadingCodexModels || !selectedCodexModel || savedCodexConnection?.enabled}
+                      onClick={() => void addSelectedCodexModel()}>
+                      {savedCodexConnection?.enabled ? "已添加" : savedCodexConnection ? "启用所选模型" : "添加所选模型"}
+                    </button>
+                    <button className="btn" type="button" disabled={busy || loadingCodexModels}
+                      onClick={() => void refreshCodexModels(true)}>
+                      {loadingCodexModels ? "同步中…" : "刷新模型"}
+                    </button>
+                  </div>
+                  {codexModelsError && <p className="model-error" role="alert">{codexModelsError}</p>}
+                  {codexModelList?.warning && <p role="status">正在显示内置模型目录。{codexModelList.warning}</p>}
+                </div>
+              )}
+              {!props.agents.length && <p role="status">尚未添加模型连接。</p>}
               {props.agents.map((agent) => (
                 <div key={agent.id} className="node-card" style={{ marginBottom: 0 }}>
                   <div className="node-row">
@@ -450,10 +333,10 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                         type="checkbox"
                         checked={agent.enabled}
                         onChange={(e) =>
-                          void props.onUpdateAgent(agent.id, { enabled: e.target.checked })
+                          void props.onUpdateAgent(agent.id, { enabled: e.target.checked }).catch(reportError)
                         }
                       />
-                      <strong>{agent.name}</strong>
+                      <strong>{agent.modelId}</strong>
                     </label>
                     <span className="badge badge-accent">{agent.provider}</span>
                   </div>
@@ -461,29 +344,21 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                   <div style={{ color: "var(--muted)", fontSize: 11, marginTop: 4 }}>
                     {agent.provider === "agy-acp" ? (
                       <>
-                        CLI: <code>{agent.cliCommand ?? "agy"} {(agent.cliArgs ?? ["acp"]).join(" ")}</code> ·
-                        模型: <code>{agent.modelId || "default"}</code> · 权重: {agent.weight}
+                        CLI <code>{agent.cliCommand ?? "agy"} {(agent.cliArgs ?? ["acp"]).join(" ")}</code> · 工作区开发 ·
+                        {agent.enabled ? "已启用" : "已停用"}
                       </>
                     ) : (
                       <>
-                        模型: <code>{agent.modelId}</code> · 权重: {agent.weight} ·{" "}
+                        {agent.name !== agent.modelId && <>{agent.name} · </>}{agent.enabled ? "已启用" : "已停用"} ·{" "}
                         {agent.hasApiKey
                           ? agent.provider === "openai-codex"
                             ? "Codex 订阅已授权"
                             : "Key 就绪"
                           : agent.provider === "openai-codex"
                             ? "需先登录 Codex OAuth"
-                            : "未配 Key"}
+                            : agent.provider === "openai-compatible" ? "未设置 Key（本地服务可选）" : "未配 Key"}
                       </>
                     )}
-                  </div>
-
-                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 5 }}>
-                    {agent.roles.map((r) => (
-                      <span key={r} className="badge badge-workspace">
-                        {ALL_ROLES.find((ar) => ar.id === r)?.label ?? r}
-                      </span>
-                    ))}
                   </div>
 
                   <div className="node-actions">
@@ -493,27 +368,29 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                     </button>
                     <button
                       className="btn btn-xs btn-danger"
-                      disabled={props.agents.length <= 1}
-                      onClick={() => void props.onDeleteAgent(agent.id)}
+                      onClick={() => void props.onDeleteAgent(agent.id).catch(reportError)}
                     >
                       删除
                     </button>
                   </div>
-                  {diagnostics[agent.id]&&<small role="status">{diagnostics[agent.id]}</small>}
+                  <small role="status">{diagnostics[agent.id] || (agent.lastTest
+                    ? "最近测试 " + new Date(agent.lastTest.testedAt).toLocaleString() + " · " + agent.lastTest.detail +
+                      (agent.lastTest.ok ? " · " + (agent.lastTest.elapsedMs/1000).toFixed(1) + " 秒" : "")
+                    : "尚未测试")}</small>
                 </div>
               ))}
-            </div>
+            </div>}
 
-            <div className="context-box" style={{ marginBottom: 0, display: "flex", flexDirection: "column", gap: 8 }}>
-              <strong>{editingId ? "编辑 Agent" : "新增异构 / 订阅 Agent"}</strong>
+            {formOpen && <div className="model-profile-form">
+              <strong>{editingId ? "编辑模型连接" : "新建模型连接"}</strong>
               <label>
-                显示名称
+                连接别名（可选）
                 <input
                   className="input"
                   style={{ width: "100%", marginTop: 3 }}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="例如：Codex 开发 / agy Gemini 审查官"
+                  placeholder="留空使用模型 ID"
                 />
               </label>
 
@@ -532,6 +409,8 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                         ? codexModelList?.defaultModelId || PROVIDER_PRESETS[p].defaultModel
                         : PROVIDER_PRESETS[p].defaultModel,
                     );
+                    setApiKey("");
+                    setReasoningEffort(undefined);
                     if (p === "agy-acp") {
                       setCliCommand("agy");
                       setCliArgsText("acp");
@@ -670,7 +549,7 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                   );
                 })()}
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <div>
                 <label>
                   {provider === "agy-acp" ? "Model ID (default=跟随agy)" : "Model ID"}
                   <input
@@ -678,18 +557,6 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                     style={{ width: "100%", marginTop: 3 }}
                     value={modelId}
                     onChange={(e) => setModelId(e.target.value)}
-                  />
-                </label>
-                <label>
-                  决策权重 (Weight)
-                  <input
-                    type="number"
-                    step={0.1}
-                    min={0.1}
-                    className="input"
-                    style={{ width: "100%", marginTop: 3 }}
-                    value={weight}
-                    onChange={(e) => setWeight(Math.max(0.1, Number(e.target.value) || 1))}
                   />
                 </label>
               </div>
@@ -747,22 +614,6 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                 </>
               )}
 
-              <div>
-                <div style={{ marginBottom: 4 }}>承担环节（Roles）</div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  {ALL_ROLES.map((r) => (
-                    <label key={r.id} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                      <input
-                        type="checkbox"
-                        checked={roles.includes(r.id)}
-                        onChange={() => toggleRole(r.id)}
-                      />
-                      {r.label}
-                    </label>
-                  ))}
-                </div>
-              </div>
-
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, alignItems: "center" }}>
                 <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <input
@@ -772,6 +623,17 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                   />
                   启用 Thinking
                 </label>
+                {provider === "openai-codex" && thinkingEnabled && editEfforts.length > 0 && (
+                  <label>默认 effort
+                    <select value={editedEffort ?? ""} onChange={event => {
+                      const value = event.target.value;
+                      setReasoningEffort(isCodexReasoningEffort(value) ? value : undefined);
+                    }}>
+                      <option value="">默认</option>
+                      {editEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+                    </select>
+                  </label>
+                )}
                 <label>
                   步数上限 (0=不限)
                   <input
@@ -786,27 +648,13 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                 </label>
               </div>
 
-              <label>
-                视角职责提示词后缀（可选）
-                <textarea
-                  className="textarea"
-                  rows={2}
-                  style={{ width: "100%", marginTop: 3 }}
-                  value={suffix}
-                  onChange={(e) => setSuffix(e.target.value)}
-                  placeholder="例如：重点关注内存安全、并发竞态与错误路径"
-                />
-              </label>
-
               <div className="topbar-group" style={{ justifyContent: "flex-end", marginTop: 4 }}>
-                {editingId && (
-                  <button className="btn" onClick={resetForm}>
-                    取消编辑
+                  <button className="btn" disabled={busy} onClick={() => { resetForm(); setFormOpen(false); setError(""); }}>
+                    取消
                   </button>
-                )}
                 <button
                   className="btn btn-primary"
-                  disabled={busy || !name.trim() || !modelId.trim() || roles.length === 0}
+                  disabled={busy || !modelId.trim()}
                   onClick={async () => {
                     setBusy(true);
                     const parsedCliArgs = cliArgsText
@@ -814,9 +662,11 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                       .split(/\s+/)
                       .filter(Boolean);
                     try {
+                      setError("");
+                      if (editingId) setDiagnostics(previous => ({...previous, [editingId]: ""}));
                       if (editingId) {
                         await props.onUpdateAgent(editingId, {
-                          name: name.trim(),
+                          name: name.trim() || modelId.trim(),
                           provider,
                           baseUrl: baseUrl.trim(),
                           modelId: modelId.trim(),
@@ -825,14 +675,12 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                             : {}),
                           ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
                           thinkingEnabled,
+                          ...(provider === "openai-codex" && editEfforts.length ? { reasoningEffort: editedEffort ?? null } : {}),
                           maxSteps,
-                          roles,
-                          weight,
-                          systemPromptSuffix: suffix.trim() || undefined,
                         });
                       } else {
                         await props.onCreateAgent({
-                          name: name.trim(),
+                          name: name.trim() || modelId.trim(),
                           enabled: true,
                           provider,
                           baseUrl: baseUrl.trim(),
@@ -842,25 +690,193 @@ export function AgentPoolModal(props: AgentPoolModalProps) {
                             : {}),
                           apiKey: apiKey.trim(),
                           thinkingEnabled,
+                          ...(provider === "openai-codex" && editedEffort ? { reasoningEffort: editedEffort } : {}),
                           maxSteps,
-                          roles,
-                          weight,
-                          systemPromptSuffix: suffix.trim() || undefined,
                         });
                       }
                       resetForm();
+                      setFormOpen(false);
+                    } catch (error) {
+                      reportError(error);
                     } finally {
                       setBusy(false);
                     }
                   }}
                 >
-                  {busy ? "保存中..." : editingId ? "保存修改" : "添加到 Agent 池"}
+                  {busy ? "保存中…" : "保存连接"}
                 </button>
               </div>
+            </div>}
+      <details className="model-disclosure model-subscriptions" onToggle={e => setSubscriptionsOpen(e.currentTarget.open)}>
+        <summary tabIndex={0}>订阅与登录 <ChevronDown size={15} /></summary>
+          <div className="subscription-grid">
+            <div className="context-box" style={{ marginBottom: 0 }}>
+              <div className="node-row">
+                <strong>OpenAI Codex 订阅 (ChatGPT Plus/Pro)</strong>
+                <span
+                  className={`badge ${codexStatus?.connected ? "badge-workspace" : "badge-scratch"}`}
+                >
+                  {codexStatus?.connected
+                    ? `已登录 · ${codexStatus.accountId?.slice(0, 10) ?? "OAuth"}`
+                    : "未登录"}
+                </span>
+              </div>
+
+              <div className="node-actions" style={{ marginTop: 6 }}>
+                <button
+                  className="btn btn-xs btn-primary"
+                  disabled={busy} onClick={() => void updateLogin(async () => {
+                    setOauthMsg(null);
+                    const res = await api.startOAuthLogin("openai-codex", "browser");
+                    setCodexStatus(res.status);
+                  })}
+                >
+                  浏览器 OAuth 登录
+                </button>
+                <button
+                  className="btn btn-xs"
+                  disabled={busy} onClick={() => void updateLogin(async () => {
+                    setOauthMsg(null);
+                    const res = await api.startOAuthLogin("openai-codex", "device_code");
+                    setCodexStatus(res.status);
+                  })}
+                >
+                  设备码登录
+                </button>
+                {codexStatus?.connected && (
+                  <button
+                    className="btn btn-xs btn-danger"
+                    disabled={busy} onClick={() => void updateLogin(async () => {
+                      const res = await api.logoutOAuth("openai-codex");
+                      setCodexModelList(null);
+                      setCodexModelChoice("");
+                      setCodexStatus(res.status);
+                      await props.onRefreshAgents();
+                    })}
+                  >
+                    退出登录
+                  </button>
+                )}
+              </div>
+
+              {codexStatus?.activeLogin &&
+                (codexStatus.activeLogin.status === "waiting_auth" ||
+                  codexStatus.activeLogin.status === "starting" ||
+                  codexStatus.activeLogin.status === "failed") && (
+                  <div
+                    style={{
+                      marginTop: 8,
+                      paddingTop: 6,
+                      borderTop: "1px solid var(--border)",
+                      fontSize: 11,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                    }}
+                  >
+                    {codexStatus.activeLogin.authUrl && (
+                      <div>
+                        请在浏览器授权：{" "}
+                        <a
+                          href={codexStatus.activeLogin.authUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          点击打开 OpenAI 授权页面
+                        </a>
+                      </div>
+                    )}
+                    {codexStatus.activeLogin.userCode && (
+                      <div>
+                        打开{" "}
+                        <a
+                          href={codexStatus.activeLogin.verificationUri}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          {codexStatus.activeLogin.verificationUri}
+                        </a>{" "}
+                        并输入设备码：{" "}
+                        <strong style={{ color: "var(--workspace)", fontSize: 13 }}>
+                          {codexStatus.activeLogin.userCode}
+                        </strong>
+                      </div>
+                    )}
+                    {codexStatus.activeLogin.needsManualCode && (
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <input
+                          className="input"
+                          style={{ flex: 1, fontSize: 11 }}
+                          value={manualCodeInput}
+                          onChange={(e) => setManualCodeInput(e.target.value)}
+                          placeholder="若 1455 端口被占用，请粘贴浏览器回调 URL 或授权码"
+                        />
+                        <button
+                          className="btn btn-xs btn-primary"
+                          disabled={busy || !manualCodeInput.trim()} onClick={() => void updateLogin(async () => {
+                            const res = await api.submitOAuthCode("openai-codex", manualCodeInput);
+                            if (res.accepted) {
+                              setManualCodeInput("");
+                              setOauthMsg("已提交授权码，正在交换 Token...");
+                              await refreshSubscriptionStatus();
+                            }
+                          })}
+                        >
+                          提交
+                        </button>
+                      </div>
+                    )}
+                    {codexStatus.activeLogin.error && (
+                      <div style={{ color: "var(--danger)" }}>{codexStatus.activeLogin.error}</div>
+                    )}
+                    {(codexStatus.activeLogin.status === "waiting_auth" ||
+                      codexStatus.activeLogin.status === "starting") && (
+                      <div>
+                        <button
+                          className="btn btn-xs"
+                          disabled={busy} onClick={() => void updateLogin(async () => {
+                            await api.cancelOAuthLogin("openai-codex");
+                            await refreshSubscriptionStatus();
+                          })}
+                        >
+                          取消登录流程
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              {oauthMsg && <div style={{ color: "var(--workspace)", fontSize: 11, marginTop: 4 }}>{oauthMsg}</div>}
+            </div>
+
+            <div className="context-box" style={{ marginBottom: 0 }}>
+              <div className="node-row">
+                <strong>Antigravity CLI · Gemini 订阅 (agy acp)</strong>
+                <span
+                  className={`badge ${agyInfo?.installed ? "badge-workspace" : "badge-danger"}`}
+                >
+                  {agyInfo?.installed ? "已检测到 agy" : "未检测到 agy"}
+                </span>
+              </div>
+              <div style={{ color: "var(--muted)", fontSize: 11, marginTop: 6, lineHeight: 1.45 }}>
+                {agyInfo?.resolvedPath ? (
+                  <div>
+                    路径：<code>{agyInfo.resolvedPath}</code>
+                  </div>
+                ) : (
+                  <div>未在 PATH 中找到 agy，可自定义 CLI 绝对路径。</div>
+                )}
+                <div style={{ marginTop: 3 }}>
+                  通过官方 ACP stdio 协议直接复用本机 <code>agy</code> 登录态（Google AI Pro /
+                  Ultra）。如尚未登录，请在终端执行 <code>agy acp --login</code>。
+                </div>
+              </div>
+              <button className="btn btn-xs" disabled={busy} onClick={() => void handleQuickAddAgy()}>添加 Gemini 连接</button>
             </div>
           </div>
-        </div>
-      </div>
+
+      </details>
     </div>
   );
 }

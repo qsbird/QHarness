@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { TurnActivity } from "@qharness/shared";
 import { builtinPresets, startWorkflow, type TaskWorkflow, type WorkflowPreset } from "@qharness/shared";
 import type { QHarnessDb } from "./db.js";
 
@@ -9,6 +10,8 @@ export function migrateWorkbench(db:DatabaseSync) {
   db.exec("BEGIN IMMEDIATE");
   try{
     if(!has("sessions","revision"))db.exec("ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    if(!has("sessions","preferred_agent_id"))db.exec("ALTER TABLE sessions ADD COLUMN preferred_agent_id TEXT");
+    if(!has("sessions","last_opened_at"))db.exec("ALTER TABLE sessions ADD COLUMN last_opened_at INTEGER");
     if(!has("sessions","workflow_json"))db.exec("ALTER TABLE sessions ADD COLUMN workflow_json TEXT");
     if(!has("turn_nodes","stage_at_start"))db.exec("ALTER TABLE turn_nodes ADD COLUMN stage_at_start TEXT");
     db.exec([
@@ -77,14 +80,59 @@ export class WorkbenchStore {
     return this.store.getSession(sessionId)!;
   }
   cursor(id:string){return Number(this.db.prepare("SELECT coalesce(max(seq),0) AS seq FROM wb_events WHERE session_id=?").get(id)!.seq);}
+  materials(id:string) {
+    return this.db.prepare("SELECT name,hash FROM wb_attachments WHERE session_id=? AND rowid IN(SELECT max(rowid) FROM wb_attachments WHERE session_id=? GROUP BY name) ORDER BY name").all(id,id);
+  }
+  detach(id:string,name:string,expected:string) {
+    const active=this.db.prepare("SELECT hash FROM wb_attachments WHERE session_id=? AND name=? ORDER BY rowid DESC LIMIT 1").get(id,name);
+    if(active?.hash!==expected)throw issue(409,"任务资料版本已变化，请重新打开。");
+    this.db.prepare("DELETE FROM wb_attachments WHERE session_id=? AND name=?").run(id,name);
+    return {name};
+  }
   attach(id:string,name:string,contents:string){
     if(typeof name!=="string"||!name.trim()||typeof contents!=="string")throw issue(400,"附件需要名称和文本");
     const hash=createHash("sha256").update(contents).digest("hex");
-    this.db.prepare("INSERT OR IGNORE INTO wb_attachments VALUES(?,?,?,?,?)").run(id,name,hash,contents,Date.now());
+    this.db.prepare("INSERT OR REPLACE INTO wb_attachments VALUES(?,?,?,?,?)").run(id,name,hash,contents,Date.now());
     return {name,hash};
+  }
+  taskSummaries(projectId: string) {
+    return this.db.prepare(`SELECT s.id, s.title, s.active_node_id AS activeNodeId,
+        MAX(COALESCE(s.last_opened_at, 0), COALESCE(latest.created_at, s.created_at)) AS recentAt,
+        CASE WHEN permission.node_id IS NOT NULL THEN 'waiting'
+             WHEN running.id IS NOT NULL OR job.id IS NOT NULL THEN 'running'
+             WHEN head.status = 'failed' THEN 'failed' ELSE 'idle' END AS status,
+        COALESCE(permission.node_id, running.id, job.node_id, head.id) AS statusNodeId
+      FROM sessions s
+      LEFT JOIN turn_nodes head ON head.id = s.active_node_id
+      LEFT JOIN turn_nodes latest ON latest.id = (
+        SELECT n.id FROM turn_nodes n WHERE n.session_id=s.id ORDER BY n.created_at DESC LIMIT 1)
+      LEFT JOIN turn_nodes running ON running.id = (
+        SELECT n.id FROM turn_nodes n WHERE n.session_id=s.id AND n.status='running' ORDER BY n.created_at DESC LIMIT 1)
+      LEFT JOIN wb_permissions permission ON permission.rowid = (
+        SELECT p.rowid FROM wb_permissions p WHERE p.session_id=s.id AND p.status='pending' ORDER BY p.rowid DESC LIMIT 1)
+      LEFT JOIN candidate_runs job ON job.rowid = (
+        SELECT j.rowid FROM candidate_runs j WHERE j.session_id=s.id AND j.state='running' ORDER BY j.rowid DESC LIMIT 1)
+      WHERE s.project_id=? ORDER BY recentAt DESC, s.id`).all(projectId);
   }
   partial(sessionId:string,nodeId:string){
     return this.db.prepare("SELECT json_extract(body,'$.delta') AS delta FROM wb_events WHERE session_id=? AND json_extract(body,'$.type')='assistant_delta' AND json_extract(body,'$.nodeId')=? ORDER BY seq").all(sessionId,nodeId).map(r=>r.delta).join("");
+  }
+  turnActivity(sessionId: string, nodeId: string): TurnActivity | undefined {
+    const row = this.db.prepare(`SELECT json_extract(body, '$.type') AS type,
+      json_extract(body, '$.step') AS step, json_extract(body, '$.maxSteps') AS maxSteps,
+      json_extract(body, '$.toolName') AS toolName, json_extract(body, '$.isError') AS isError
+      FROM wb_events WHERE session_id = ?
+      AND json_extract(body, '$.nodeId') = ?
+      AND json_extract(body, '$.type') IN ('step_started', 'tool_start', 'tool_end')
+      ORDER BY seq DESC LIMIT 1`).get(sessionId, nodeId);
+    if (!row) return undefined;
+    if (row.type === "step_started") {
+      return { nodeId, type: row.type, step: Number(row.step), maxSteps: Number(row.maxSteps) };
+    }
+    const toolName = String(row.toolName);
+    return row.type === "tool_start"
+      ? { nodeId, type: row.type, toolName }
+      : { nodeId, type: "tool_end", toolName, isError: Boolean(row.isError) };
   }
   events(id:string,after:number,limit=256){return this.db.prepare("SELECT seq,body FROM wb_events WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?").all(id,after,limit).map(r=>({...JSON.parse(String(r.body)),eventSeq:Number(r.seq)}));}
   event(event:{type:string;sessionId:string}) {

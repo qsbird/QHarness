@@ -18,7 +18,7 @@ import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
-import type { AgentProfile, CodexModelOption, DeepSeekSettings } from "@qharness/shared";
+import { CODEX_REASONING_EFFORTS, isCodexReasoningEffort, type AgentProfile, type CodexModelOption, type CodexReasoningEffort, type DeepSeekSettings } from "@qharness/shared";
 import { type QStreamFn, createDeepSeekRuntime } from "./deepseek.js";
 
 export const DEFAULT_CODEX_MODEL_ID = "gpt-6.2-sol";
@@ -64,6 +64,9 @@ export function getCodexCatalogModels(): CodexModelOption[] {
       contextWindow: model.contextWindow,
       maxTokens: model.maxTokens,
       reasoning: model.reasoning,
+      reasoningEfforts: model.reasoning
+        ? CODEX_REASONING_EFFORTS.filter(effort => !model.thinkingLevelMap || model.thinkingLevelMap[effort] === effort)
+        : [],
       source: "catalog",
     });
   }
@@ -168,6 +171,12 @@ export function parseLiveCodexModelsPayload(
       positiveFiniteNumber(entry.max_output_tokens) ??
       positiveFiniteNumber(entry.max_tokens) ??
       catalogMatch?.maxTokens;
+    const advertisedEfforts = entry.supported_reasoning_levels;
+    const reasoningEfforts = Array.isArray(advertisedEfforts)
+      ? CODEX_REASONING_EFFORTS.filter(effort => advertisedEfforts.some((level: unknown) =>
+          level === effort || (level && typeof level === "object" && "effort" in level && level.effort === effort),
+        ))
+      : catalogMatch?.reasoningEfforts;
     const reasoning = Array.isArray(entry.supported_reasoning_levels)
       ? entry.supported_reasoning_levels.length > 0
       : typeof entry.reasoning === "boolean"
@@ -186,6 +195,7 @@ export function parseLiveCodexModelsPayload(
       ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(maxTokens !== undefined ? { maxTokens } : {}),
       ...(reasoning !== undefined ? { reasoning } : {}),
+      ...(reasoningEfforts !== undefined ? { reasoningEfforts } : {}),
       ...(description !== undefined ? { description } : {}),
       source: "live",
     };
@@ -279,6 +289,7 @@ export async function fetchLiveCodexModels(
 }
 
 export interface AgentModelRuntime {
+  reasoningEffort?: CodexReasoningEffort;
   model: Model<Api>;
   streamFn: QStreamFn;
   completeText: (prompt: string, signal?: AbortSignal) => Promise<string>;
@@ -402,13 +413,16 @@ export function createAgentRuntime(
     };
 
     const explicitAgentKey = profile.apiKey.trim() || undefined;
+    const reasoningEffort = isCodexReasoningEffort(profile.reasoningEffort) && model.reasoning
+      ? profile.reasoningEffort
+      : undefined;
     const streamFn: QStreamFn = (reqModel, context, options?: ModelsSimpleStreamOptions) => {
       // Only forward apiKey when explicitly supplied so pi-ai falls back to CredentialStore OAuth auto-refresh
       const overrideKey = options?.apiKey || explicitAgentKey;
       const callOptions: ModelsSimpleStreamOptions = {
         ...options,
         reasoning:
-          options?.reasoning ?? (profile.thinkingEnabled && reqModel.reasoning ? "high" : undefined),
+          options?.reasoning ?? (reqModel.reasoning ? reasoningEffort ?? "high" : undefined),
       };
       if (overrideKey !== undefined) {
         callOptions.apiKey = overrideKey;
@@ -420,6 +434,7 @@ export function createAgentRuntime(
 
     return {
       model,
+      reasoningEffort,
       streamFn,
       completeText: makeCompleteText(model, streamFn),
     };

@@ -16,7 +16,8 @@ const dir = await mkdtemp(path.join(os.tmpdir(), "qh-clients-"));
 const repo = path.join(dir, "project");
 const executeFile = promisify(execFile);
 function runtime(profile) {
-  const id = profile.id;
+  const id = profile.modelId ?? profile.id;
+  const markdownFixture = "## Result\n\n- Checked\n\n" + "```python\n" + "if True:\n    pass\n" + "```";
   const model = {
     id,
     name: id,
@@ -30,7 +31,7 @@ function runtime(profile) {
   };
   return {
     model,
-    completeText: async () => "Acceptance response",
+    completeText: async () => markdownFixture,
     streamFn: () => {
       const stream = new AssistantMessageEventStream();
       const message = {
@@ -40,7 +41,7 @@ function runtime(profile) {
         model: id,
         timestamp: Date.now(),
         stopReason: "stop",
-        content: [{ type: "text", text: "Acceptance response from " + id }],
+        content: [{ type: "text", text: "Acceptance response from " + id + "\n\n" + markdownFixture }],
         usage: {
           input: 1,
           output: 4,
@@ -63,6 +64,12 @@ const app = createQHarnessServer({
   dataDir: path.join(dir, "data"),
   webDistDir: path.join(root, "apps/web/dist"),
   modelFactory: { createRuntime: () => runtime({ id: "test" }), createAgentRuntime: runtime },
+  oauthFetch: async () => Response.json({
+    models: [
+      { slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol" },
+      { slug: "gpt-6.2-astra", display_name: "GPT-6.2 Astra" },
+    ],
+  }),
 });
 let browser;
 try {
@@ -154,11 +161,42 @@ try {
   await page.getByRole("button", { name: "展开折叠的 1005 轮" }).waitFor();
   await search.fill("#08");
   await row(main.get(8)).click();
+  const settings = page.getByRole("dialog", { name: "工程与模型" });
+  await page.getByRole("button", { name: "工程与模型" }).click();
+  await settings.getByRole("tab", { name: "模型" }).click();
+  await settings.getByRole("tabpanel", { name: "模型" }).waitFor();
+  await settings.getByText("尚未添加模型连接。").waitFor();
+  await settings.getByRole("button", { name: "关闭弹窗" }).click();
+  await app.service.credentialStore.modify("openai-codex", async () => ({
+    type: "oauth",
+    access: "fixture-codex-access",
+    refresh: "fixture-codex-refresh",
+    expires: Date.now() + 3600_000,
+    accountId: "fixture-codex-account",
+  }));
+  await page.getByRole("button", { name: "工程与模型" }).click();
+  await settings.getByRole("tab", { name: "模型" }).click();
+  const codexPicker = settings.getByRole("combobox", { name: "Codex 订阅模型" });
+  await codexPicker.selectOption("gpt-6.2-astra");
+  await settings.getByRole("button", { name: "添加所选模型" }).click();
+  await settings.getByRole("button", { name: "已添加" }).waitFor();
+  const savedCodex = app.service.listAgents().find(agent => agent.provider === "openai-codex");
+  assert.equal(savedCodex?.modelId, "gpt-6.2-astra");
+  await settings.getByRole("button", { name: "关闭弹窗" }).click();
+  assert.equal(page.url(), web.url);
+  assert.equal(await search.inputValue(), "#08");
+  assert.equal(await row(main.get(8)).getAttribute("aria-current"), "step");
   assert.equal((await cli("tree")).session.activeNodeId, main.get(12));
   await row(main.get(8)).dblclick();
   await page.getByRole("button", { name: "切换到此轮" }).click();
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   assert.equal((await cli("tree")).session.activeNodeId, main.get(8));
+  await page.getByRole("combobox", { name: "回复模型" }).selectOption(savedCodex.id);
+  const effortPicker = page.getByRole("combobox", { name: "本轮 effort" });
+  await effortPicker.selectOption("low");
+  assert.equal(await effortPicker.inputValue(), "low");
+  app.service.deleteAgent(savedCodex.id);
+  await app.service.credentialStore.delete("openai-codex");
   // A fresh CLI process creates a child at the Web-selected point.
   const follow = await cli("task", "continue", "--text", "Continue from eight");
   assert.equal(follow.node.parentId, main.get(8));
@@ -250,10 +288,10 @@ try {
   await page.keyboard.press("Enter");
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   assert.equal((await cli("tree")).session.activeNodeId, main.get(8));
-  const participants = app.service
-    .listAgents()
-    .filter((x) => x.enabled)
-    .slice(0, 2);
+  const participants = ["fixture-one", "fixture-two"].map(modelId => app.service.createAgent({
+    name: modelId, modelId, provider: "openai-compatible", baseUrl: "http://localhost",
+    enabled: true, thinkingEnabled: false,
+  }));
   const discussed = await cli(
     "discuss",
     "run",
@@ -266,13 +304,80 @@ try {
   const chosen = page.getByRole("button", { name: "B", exact: true });
   await tabTo(chosen);
   await page.keyboard.press("Enter");
-  await page.getByText("已采纳 B", { exact: true }).waitFor();
+  await page.getByText("已采纳 B · fixture-two", { exact: true }).waitFor();
   assert.equal((await cli("discuss", "show", session.id, discussed.nodeId)).choice, "B");
   const dimensions = await page.evaluate(() => ({
     viewport: innerWidth,
     document: document.documentElement.scrollWidth,
   }));
   assert.ok(dimensions.document <= dimensions.viewport);
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.reload();
+  const replyPicker = page.getByRole("combobox", { name: "回复模型" });
+  await replyPicker.selectOption(participants[1].id);
+  await page.getByText("发送给 fixture-two", { exact: true }).waitFor();
+  const prompt = "Confirm the browser routes to fixture-two";
+  await page.getByRole("textbox", { name: "对话输入框" }).fill(prompt);
+  await page.getByRole("button", { name: "发送消息" }).click();
+  await page.waitForFunction(() => !document.querySelector('[aria-label="对话输入框"]')?.value);
+  const routed = (await cli("tree")).nodes.find(n => n.userPrompt === prompt);
+  assert.equal(routed?.agentName, "fixture-two");
+  assert.equal(await replyPicker.inputValue(), participants[1].id);
+  const renderedReply = page.locator(".reply-text .reply-markdown").last();
+  await renderedReply.getByRole("heading", {name:"Result"}).waitFor();
+  assert.equal(await renderedReply.locator("pre code").innerText(), "if True:\n    pass");
+  await page.context().grantPermissions(["clipboard-read","clipboard-write"], {origin:url});
+  await renderedReply.getByRole("button", {name:"复制代码"}).click();
+  const clipboardText = await page.evaluate(() => navigator.clipboard.readText());
+  assert.equal(clipboardText.replace(/\r\n/g, "\n"), "if True:\n    pass");
+  await page.getByRole("button", {name:"切换任务", exact:true}).click();
+  const tasks = page.getByRole("dialog", {name:"切换工程任务"});
+  await tasks.getByRole("searchbox", {name:"搜索工程任务"}).fill("missing-fixture-title");
+  await tasks.getByText("没有匹配的任务。").waitFor();
+  await tasks.getByRole("searchbox").fill(session.title);
+  await tasks.getByRole("link", {name:new RegExp(session.title)}).waitFor();
+  await tasks.getByRole("button",{name:"关闭弹窗"}).click();
+  await search.fill("#08");
+  await row(main.get(8)).press("Shift+F10");
+  await page.getByRole("button",{name:"从此轮独立实现"}).click();
+  const candidate = page.getByRole("dialog",{name:"独立候选实现"});
+  await candidate.getByRole("button",{name:"切换工作位置并开始"}).waitFor();
+  assert.equal(await candidate.getByRole("group",{name:"本次独立实现的模型"}).getByRole("checkbox",{checked:true}).count(), 2);
+  await candidate.getByRole("button",{name:"关闭弹窗"}).click();
+  assert.equal((await cli("tree")).session.activeNodeId, routed.id);
+  await search.fill("");
+
+  await page.getByRole("switch", { name: "本轮双模型讨论" }).click();
+  assert.equal(await page.getByRole("combobox", { name: "讨论模型 A" }).inputValue(), participants[0].id);
+  assert.equal(await page.getByRole("combobox", { name: "讨论模型 B" }).inputValue(), participants[1].id);
+  assert.equal(await replyPicker.count(), 0);
+  await page.goto(new URL("/?demo=1", url).href);
+  await page.getByRole("button", {name:"进入真实开发"}).waitFor();
+  assert.equal(await replyPicker.count(), 0);
+  const editor = page.getByRole("textbox", {name:"对话输入框"});
+  await editor.fill("carry the demo draft without sending");
+  await page.getByRole("button", {name:"进入真实开发"}).click();
+  await page.getByRole("button", {name:/Main Session/}).click();
+  await page.waitForFunction(() => document.querySelector('[aria-label="对话输入框"]')?.value.includes("carry the demo draft"));
+  const restoredDual = page.getByRole("switch", {name:"本轮双模型讨论"});
+  assert.equal(await restoredDual.getAttribute("aria-checked"), "true");
+  await restoredDual.click();
+  assert.equal(await replyPicker.inputValue(), participants[1].id);
+  await editor.fill("/mo");
+  await editor.press("Enter");
+  const modelDialog = page.getByRole("dialog", {name:"选择回复模型"});
+  await modelDialog.getByRole("button", {name:/fixture-one/}).click();
+  await page.getByText("发送给 fixture-one", {exact:true}).waitFor();
+  await editor.fill("/");
+  await page.getByRole("button",{name:/\/diff/}).click();
+  assert.equal(await page.getByRole("button",{name:/本轮变更/}).getAttribute("aria-current"),"page");
+  await page.route("**/api/projects", route => route.fulfill({status:503,json:{error:"fixture offline"}}));
+  await page.goto(url);
+  await page.getByRole("heading", {name:"无法连接工程服务"}).waitFor();
+  assert.equal(await editor.count(), 0);
+  await page.unroute("**/api/projects");
+  await page.getByRole("button",{name:"重试连接"}).click();
+  await page.waitForURL("**/?session=" + session.id);
   assert.deepEqual(errors, []);
   console.log(
     JSON.stringify({

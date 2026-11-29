@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useImperativeHandle, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { GitCompareArrows, GitFork } from "lucide-react";
 import type {
@@ -19,6 +19,7 @@ interface Props {
   selected: string | null;
   nodes: TurnNode[];
   agents: AgentProfile[];
+  launcherRef?: Ref<{openFrom:(nodeId: string) => void}>;
   onInspect: (id: string) => void;
 }
 interface Job {
@@ -75,7 +76,9 @@ export function CandidateWorkbench({
   nodes,
   agents,
   onInspect,
+  launcherRef,
 }: Props) {
+  const [source, setSource] = useState<string | null>(null);
   const [open, setOpen] = useState(false),
     [form, setForm] = useState(false),
     [prompt, setPrompt] = useState(""),
@@ -120,20 +123,22 @@ export function CandidateWorkbench({
       clearInterval(id);
     };
   }, [open, base]);
-  function show() {
+  function show(from?: string) {
+    setSource(from ?? head);
     const n = records.find(
       (r) => r.id === selected || r.multiAgent?.candidates?.some((c) => c.nodeId === selected),
     );
     setRecordId(n?.id ?? records[0]?.id ?? "");
     setPreview(null);
     setRevise("");
-    setForm(!records.length);
+    setForm(!!from || !records.length);
     setError("");
     setOpen(true);
-    setDevs(agents.filter((a) => a.roles.includes("developer")).map((a) => a.id));
-    setAnalysts(agents.filter((a) => a.roles.includes("analyst")).map((a) => a.id));
-    setReviewers(agents.filter((a) => a.roles.includes("reviewer")).map((a) => a.id));
+    setDevs(agents.slice(0, 2).map(a => a.id));
+    setAnalysts([]);
+    setReviewers([]);
   }
+  useImperativeHandle(launcherRef, () => ({ openFrom: show }));
   async function action(fn: () => Promise<void>) {
     setBusy(true);
     setError("");
@@ -145,11 +150,18 @@ export function CandidateWorkbench({
       setBusy(false);
     }
   }
-  async function launch(input: RunMultiAgentInput) {
+  async function launch(input: RunMultiAgentInput, checkoutSource = false) {
+    let expectedRevision = revision;
+    if (checkoutSource && input.parentId && input.parentId !== head) {
+      const result = await request<{session:{revision:number}}>(base + "/checkout", {
+        targetNodeId:input.parentId, expectedSessionRevision:revision, requestId:crypto.randomUUID(),
+      });
+      expectedRevision = result.session.revision;
+    }
     const run = await request<{ runId: string }>(base + "/multi-agent", {
       ...input,
       requestId: crypto.randomUUID(),
-      expectedSessionRevision: revision,
+      expectedSessionRevision: expectedRevision,
     });
     setJobs((old) => [
       { runId: run.runId, state: "running", phase: "development", message: "已接收", nodeId: null },
@@ -171,8 +183,8 @@ export function CandidateWorkbench({
               checked={ids.includes(a.id)}
               onChange={(e) => set(e.target.checked ? [...ids, a.id] : ids.filter((i) => i !== a.id))}
             />
-            {a.name}
-            <small>{a.modelId}</small>
+            {a.modelId}
+            <small>{a.name === a.modelId ? a.provider : a.name}</small>
           </label>
         ))}
       </fieldset>
@@ -251,11 +263,13 @@ export function CandidateWorkbench({
               开发需求
               <textarea value={prompt} rows={3} onChange={(e) => setPrompt(e.target.value)} />
             </label>
-            <div className="candidate-roles">
-              {roles("需求分析", analysts, setAnalysts)}
-              {roles("独立实现", devs, setDevs)}
-              {roles("代码评审", reviewers, setReviewers)}
-            </div>
+            {source && <p>起点 · {nodes.find(n => n.id === source)?.userPrompt.slice(0, 90) || "工程基线"}
+              {source !== head && " · 开始时会将任务工作位置切换到这一轮。"}</p>}
+            <div className="candidate-roles">{roles("本次独立实现的模型", devs, setDevs)}</div>
+            <details><summary>添加需求分析或独立评审</summary><div className="candidate-roles">
+              {roles("先分析需求", analysts, setAnalysts)}
+              {roles("实现后评审", reviewers, setReviewers)}
+            </div></details>
             <label>
               统一验证命令
               <textarea
@@ -275,7 +289,9 @@ export function CandidateWorkbench({
                 onClick={() =>
                   void action(() =>
                     launch({
-                      parentId: head,
+                      parentId: source ?? head,
+                      arbiterAgentId: reviewers[0] ?? analysts[0] ?? devs[0],
+                      quorumMode: "majority",
                       prompt: prompt.trim(),
                       stages: [
                         ...(analysts.length ? ["requirements" as const] : []),
@@ -292,11 +308,11 @@ export function CandidateWorkbench({
                             .filter(Boolean)
                             .map((command, i) => ({ name: "检查 " + (i + 1), command }))
                         : undefined,
-                    }),
+                    }, true),
                   )
                 }
               >
-                开始运行
+                {source && source !== head ? "切换工作位置并开始" : "开始运行"}
               </button>
             </footer>
           </>
@@ -564,6 +580,7 @@ export function CandidateWorkbench({
                 className="primary"
                 disabled={busy || !!active}
                 onClick={() => {
+                  setSource(head);
                   setForm(true);
                   setPrompt("");
                 }}
@@ -578,7 +595,7 @@ export function CandidateWorkbench({
   );
   return (
     <>
-      <button className="candidate-launch" title="比较独立候选、验证与盲审" onClick={show}>
+      <button className="candidate-launch" title="比较独立候选、验证与盲审" onClick={() => show()}>
         <GitFork size={14} />
         <span>独立实现</span>
       </button>

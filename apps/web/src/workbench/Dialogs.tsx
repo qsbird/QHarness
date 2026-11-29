@@ -31,11 +31,13 @@ export function Dialog({
   icon,
   children,
   close,
+  className,
 }: {
   title: string;
   icon?: ReactNode;
   children: ReactNode;
   close: () => void;
+  className?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null),
     titleId = useId();
@@ -80,7 +82,7 @@ export function Dialog({
       }}
     >
       <div
-        className="studio-dialog"
+        className={className ? "studio-dialog " + className : "studio-dialog"}
         ref={ref}
         tabIndex={-1}
         role="dialog"

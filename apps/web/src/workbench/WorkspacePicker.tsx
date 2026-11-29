@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  ArrowUpRight,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -10,59 +9,66 @@ import {
   Monitor,
   Settings2,
 } from "lucide-react";
-import type { ProjectRecord, SessionRecord } from "@qharness/shared";
+import type { ProjectRecord } from "@qharness/shared";
 import { api,req } from "../api";
 import { Dialog } from "./Dialogs";
 import { sessionUrl } from "./connected";
 import { ApprovalSetting } from "./PermissionControls";
+
+type TaskSummary = {
+  id: string; title: string; activeNodeId: string | null; recentAt: number;
+  status: "idle" | "running" | "failed" | "waiting"; statusNodeId: string | null;
+};
+const statusLabel = {idle:"", running:"运行中", failed:"执行失败", waiting:"等待授权"};
 
 export function WorkspacePicker({
   close,
   initialProject,
   sessionId,
   onNew,
+  onSettings,
 }: {
   close: () => void;
   initialProject?: ProjectRecord;
   sessionId?: string | null;
   onNew?: () => void;
+  onSettings: (project?: ProjectRecord) => void;
 }) {
   const [projects, setProjects] = useState<ProjectRecord[]>([]),
     [project, setProject] = useState(initialProject);
-  const [sessions, setSessions] = useState<SessionRecord[]>([]),
+  const [sessions, setSessions] = useState<TaskSummary[]>([]),
     [loading, setLoading] = useState(true),
     [error, setError] = useState("");
-  const [waiting,setWaiting]=useState<string[]>([]);
-  useEffect(()=>{
-    if(!project)return;
-    let active=true;
-    const load=()=>req<{requests:{sessionId:string}[]}>("/api/permissions?status=pending&projectId="+encodeURIComponent(project.id))
-      .then(r=>{if(active)setWaiting(r.requests.map(q=>q.sessionId));}).catch(e=>{if(active)setError(e.message);});
-    void load();const timer=window.setInterval(load,3000);
-    return ()=>{active=false;window.clearInterval(timer);};
-  },[project]);
+  const [query, setQuery] = useState("");
   useEffect(() => {
-    let selected = true;
+    let active = true;
+    setQuery("");
     setLoading(true);
     setError("");
-    const req = project
-      ? api.listSessions(project.id).then((r) => {
-          if (selected) setSessions(r.sessions);
-        })
-      : api.listProjects().then((r) => {
-          if (selected) setProjects(r.projects);
-        });
-    void req
-      .catch((e) => {
-        if (selected) setError(e.message);
-      })
-      .finally(() => {
-        if (selected) setLoading(false);
-      });
-    return () => {
-      selected = false;
+    const refresh = async () => {
+      try {
+        if (project) {
+          const {sessions} = await req<{sessions: TaskSummary[]}>("/api/projects/" + project.id + "/task-summaries");
+          if (active) setSessions(sessions);
+        } else {
+          const {projects} = await api.listProjects();
+          if (active) setProjects(projects);
+        }
+        if (active) setError("");
+      } catch (e) { if (active) setError(e instanceof Error ? e.message : String(e)); }
+      finally { if (active) setLoading(false); }
     };
+    let timer: number;
+    const poll = async () => {
+      await refresh();
+      if (active && project) timer = window.setTimeout(poll, 5000);
+    };
+    void poll();
+    return () => {active = false; window.clearTimeout(timer);};
   }, [project]);
+  const search = query.trim().toLocaleLowerCase();
+  const visibleTasks = sessions.filter(s => (s.title + " " + statusLabel[s.status]).toLocaleLowerCase().includes(search));
+  const visibleProjects = projects.filter(p => (p.name + " " + p.rootPath).toLocaleLowerCase().includes(search));
   return (
     <Dialog
       title={project ? "切换工程任务" : "工作区"}
@@ -77,7 +83,7 @@ export function WorkspacePicker({
               全部工作区
             </button>
             <strong>{project.name}</strong>
-            <ApprovalSetting projectId={project.id}/>
+
           </>
         ) : (
           <a className="workspace-current" href="?demo=1">
@@ -94,6 +100,8 @@ export function WorkspacePicker({
             <strong>已导入的工程</strong>
           </div>
         )}
+        <input type="search" className="workspace-search" aria-label={project ? "搜索工程任务" : "搜索工程"}
+          placeholder={project ? "搜索任务名称或状态…" : "搜索工程名称或目录…"} value={query} onChange={e=>setQuery(e.target.value)} />
         {loading ? (
           <p>正在读取…</p>
         ) : error ? (
@@ -101,19 +109,19 @@ export function WorkspacePicker({
         ) : (
           <div className="pick-list">
             {project ? (
-              sessions.length ? (
-                sessions.map((s) => (
-                  <a key={s.id} href={sessionUrl(s.id)}>
+              visibleTasks.length ? (
+                visibleTasks.map((s) => (
+                  <a key={s.id} href={sessionUrl(s.id) + (s.status !== "idle" && s.statusNodeId ? "&turn=" + encodeURIComponent(s.statusNodeId) : "")}>
                     <MessagesSquare size={16} />
-                    <span>{s.title}{waiting.includes(s.id)&&<small>需要工具授权</small>}</span>
+                    <span><strong>{s.title}</strong><small>{[statusLabel[s.status], project.activeSessionId === s.id ? "最近打开" : "", new Date(s.recentAt).toLocaleString()].filter(Boolean).join(" · ")}</small></span>
                     {sessionId === s.id ? <Check size={14} /> : <ChevronRight size={14} />}
                   </a>
                 ))
               ) : (
-                <p>这个工程还没有任务。</p>
+                <p>{sessions.length ? "没有匹配的任务。" : "这个工程还没有任务。"}</p>
               )
-            ) : projects.length ? (
-              projects.map((p) => (
+            ) : visibleProjects.length ? (
+              visibleProjects.map((p) => (
                 <button key={p.id} onClick={() => setProject(p)}>
                   <FolderGit2 size={16} />
                   <span>
@@ -124,21 +132,21 @@ export function WorkspacePicker({
                 </button>
               ))
             ) : (
-              <p>还没有导入工程。</p>
+              <p>{projects.length ? "没有匹配的工程。" : "还没有导入工程。"}</p>
             )}
           </div>
         )}
+        {project && <details><summary>工程授权设置</summary><ApprovalSetting projectId={project.id}/></details>}
         <footer>
           {project && initialProject?.id === project.id && onNew && (
             <button className="primary" onClick={onNew}>
               新建任务
             </button>
           )}
-          <a className="outline" href="?view=tools">
+          <button className="outline" onClick={() => onSettings(project)}>
             <Settings2 size={14} />
             工程与模型
-            <ArrowUpRight size={13} />
-          </a>
+          </button>
         </footer>
       </div>
     </Dialog>

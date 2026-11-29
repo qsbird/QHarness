@@ -1,0 +1,108 @@
+.dialog-body.project-settings {
+  padding: 0;
+}
+.project-settings h3 {
+  font-size: 13px;
+  font-weight: 650;
+}
+.project-settings .project-import,
+.project-settings .project-rule-body,
+.project-settings .project-detail {
+  display: grid;
+  gap: 13px;
+  min-width: 0;
+}
+.project-settings .project-import {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--sub);
+}
+.project-settings select {
+  max-width: 100%;
+  min-width: 0;
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input);
+}
+.project-directory,
+.project-settings .project-setting-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.project-directory {
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: -6px;
+}
+.project-directory code {
+  overflow-wrap: anywhere;
+}
+.project-settings .project-setting-actions {
+  justify-content: flex-end;
+}
+.project-settings .project-task-list {
+  max-height: 180px;
+  overflow: auto;
+  margin-top: 7px;
+}
+.project-settings .project-task-list button span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.project-settings .project-detail p {
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 7px;
+}
+.project-settings .project-file-policy {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  font-size: 13px;
+}
+.project-settings .project-file-policy summary {
+  cursor: pointer;
+}
+.project-settings .project-file-policy summary small {
+  margin-left: 4px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+.project-settings .project-rule-body {
+  margin-top: 12px;
+}
+.project-settings .project-rule-list {
+  margin: 0;
+  padding: 0;
+  max-height: 170px;
+  overflow: auto;
+  border-block: 1px solid var(--soft-line);
+  list-style: none;
+}
+.project-settings .project-rule-list li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 2px;
+  font-size: 12px;
+}
+.project-settings .project-rule-list code { overflow-wrap: anywhere; }
+.project-settings .project-rule-list span { white-space: nowrap; color: var(--muted); }
+.project-settings .project-rule-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+.project-settings .project-rule-form label:first-child {
+  flex: 1 1 140px;
+}
+.project-settings [role="alert"] {
+  color: var(--text);
+  border-left: 2px solid #b16b41;
+  padding-left: 8px;
+  overflow-wrap: anywhere;
+}

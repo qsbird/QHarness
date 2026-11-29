@@ -16,6 +16,7 @@ import type {
   ResolveDecisionInput,
   RunMultiAgentInput,
   ScratchArtifact,
+  TurnActivity,
   SessionRecord,
   TurnMessageRecord,
   TurnNode,
@@ -117,7 +118,7 @@ export const api = {
     ),
 
   getSessionTree: (sessionId: string) =>
-    req<{ project: ProjectRecord; session: SessionRecord; nodes: TurnNode[];eventSeq:number;streams?:Record<string,string> }>(
+    req<{ project: ProjectRecord; session: SessionRecord; nodes: TurnNode[];eventSeq:number;streams?:Record<string,string>;activity?:TurnActivity;canSteer?:boolean }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/tree`,
     ),
   previewContext: (

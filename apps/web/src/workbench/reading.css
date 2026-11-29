@@ -1,0 +1,20 @@
+.reply-markdown { min-width: 0; overflow-wrap: anywhere; white-space: normal; line-height: 1.65; }
+.reply-markdown > :first-child { margin-top: 0; }
+.reply-markdown > :last-child { margin-bottom: 0; }
+.reply-markdown p, .reply-markdown ul, .reply-markdown ol { margin: .5em 0; }
+.reply-markdown ul, .reply-markdown ol { padding-inline-start: 1.6em; }
+.reply-markdown h1, .reply-markdown h2, .reply-markdown h3 { font-size: 1.12em; margin: 1em 0 .35em; }
+.reply-markdown p code,.reply-markdown li :not(pre) > code { font-family: var(--mono); background: var(--sub); padding: 0 .2em; border-radius: 3px; }
+.reply-markdown blockquote { margin: .6em 0; border-inline-start: 2px solid var(--line); padding-inline-start: 1em; }
+.reply-markdown table { border-collapse: collapse; display: block; overflow-x: auto; }
+.reply-markdown td, .reply-markdown th { border: 1px solid var(--line); padding: .25em .55em; }
+.reply-code { border: 1px solid var(--line); background: var(--sub); border-radius: 7px; margin: .65em 0; overflow: hidden; }
+.reply-code header { display: flex; align-items: center; justify-content: space-between; padding: 3px 9px; border-bottom: 1px solid var(--line); color: var(--muted); }
+.qh-app .reply-code button { font-size: 11px; padding: 2px 5px; }
+.reply-code pre { margin: 0; padding: 10px; overflow: auto; white-space: pre; }
+.reply-code code { font: 12px/1.6 var(--mono); }
+.diff-navigation { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }
+.diff-navigation select, .workspace-search { max-width: 100%; min-width: 0; color: var(--text); border: 1px solid var(--line); background: var(--input); border-radius: 6px; padding: 6px 8px; }
+.workspace-search { width: 100%; }
+.turn-materials { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; margin: 4px 0 8px; color: var(--muted); font-size: 11px; }
+.turn-materials span { display: inline-flex; gap: 4px; align-items: center; overflow-wrap: anywhere; }

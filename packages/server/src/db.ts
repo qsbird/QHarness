@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { migrateWorkbench } from "./workbench-store.js";
 import { DEFAULT_DEEPSEEK_SETTINGS } from "@qharness/agent-core";
 import { getDefaultQHarnessDataDir } from "@qharness/runtime-daemon";
+import { isCodexReasoningEffort } from "@qharness/shared";
 import type {
   AgentProfile,
   AgentProviderKind,
@@ -147,6 +148,7 @@ export class QHarnessDb {
         cli_command TEXT,
         cli_args_json TEXT,
         thinking_enabled INTEGER NOT NULL DEFAULT 1,
+        reasoning_effort TEXT,
         max_steps INTEGER NOT NULL DEFAULT 0,
         roles_json TEXT NOT NULL,
         weight REAL NOT NULL DEFAULT 1.0,
@@ -158,6 +160,10 @@ export class QHarnessDb {
         provider_id TEXT PRIMARY KEY,
         credential_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS model_connection_tests (
+        agent_id TEXT PRIMARY KEY REFERENCES agent_profiles(id) ON DELETE CASCADE,
+        configuration TEXT NOT NULL, started_at INTEGER NOT NULL, result TEXT NOT NULL
       );
     `);
 
@@ -183,71 +189,45 @@ export class QHarnessDb {
     if (!existingAgentCols.has("cli_args_json")) {
       this.db.exec("ALTER TABLE agent_profiles ADD COLUMN cli_args_json TEXT;");
     }
+    if (!existingAgentCols.has("reasoning_effort")) {
+      this.db.exec("ALTER TABLE agent_profiles ADD COLUMN reasoning_effort TEXT;");
+    }
 
     migrateWorkbench(this.db);
-    this.seedDefaultAgentsIfEmpty();
+    this.migrateModelConnections();
   }
 
-  private seedDefaultAgentsIfEmpty(): void {
-    const row = this.db.prepare("SELECT COUNT(*) AS cnt FROM agent_profiles").get() as
-      | { cnt: number }
-      | undefined;
-    if ((row?.cnt ?? 0) > 0) return;
-
-    const ds = this.getDeepSeekSettings();
-    const now = Date.now();
-    const defaults: AgentProfile[] = [
-      {
-        id: "agent-analyst-arch",
-        name: "架构与需求分析师",
-        enabled: true,
-        provider: "deepseek",
-        apiKey: "",
-        baseUrl: ds.baseUrl || "https://api.deepseek.com",
-        modelId: ds.modelId || "deepseek-flash",
-        thinkingEnabled: ds.thinkingEnabled,
-        maxSteps: 0,
-        roles: ["analyst", "reviewer"],
-        weight: 1.0,
-        systemPromptSuffix:
-          "你负责从架构设计、接口契约、边界条件、目录分区与可维护性视角独立分析需求与审查代码。",
-        createdAt: now,
-      },
-      {
-        id: "agent-dev-cpp",
-        name: "主力开发工程师",
-        enabled: true,
-        provider: "deepseek",
-        apiKey: "",
-        baseUrl: ds.baseUrl || "https://api.deepseek.com",
-        modelId: ds.modelId || "deepseek-flash",
-        thinkingEnabled: ds.thinkingEnabled,
-        maxSteps: 0,
-        roles: ["developer", "analyst"],
-        weight: 1.0,
-        systemPromptSuffix:
-          "你负责以最小侵入改动实现功能，遵循 C++/CMake/MSVC 规范，编译到 $env:QHARNESS_SCRATCH_BUILD 并运行 ctest 验证。",
-        createdAt: now + 1,
-      },
-      {
-        id: "agent-reviewer-sec",
-        name: "质量与安全审查官",
-        enabled: true,
-        provider: "deepseek",
-        apiKey: "",
-        baseUrl: ds.baseUrl || "https://api.deepseek.com",
-        modelId: ds.modelId || "deepseek-flash",
-        thinkingEnabled: ds.thinkingEnabled,
-        maxSteps: 0,
-        roles: ["reviewer", "arbiter"],
-        weight: 1.2,
-        systemPromptSuffix:
-          "你负责从缺陷排查、内存安全/UB、异常边界、只读区保护与工作区洁净度视角独立盲审并做出客观仲裁。",
-        createdAt: now + 2,
-      },
-    ];
-    for (const agent of defaults) {
-      this.insertAgentProfile(agent);
+  private migrateModelConnections(): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const migrated = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archived_model_presets'").get();
+      if (!migrated) {
+        this.db.exec("CREATE TABLE archived_model_presets (profile_id TEXT PRIMARY KEY REFERENCES agent_profiles(id) ON DELETE CASCADE)");
+        // Keep the original IDs and prompts addressable by frozen turns. New turns use plain connections.
+        const factoryNames = new Map([
+          ["agent-analyst-arch", "架构与需求分析师"],
+          ["agent-dev-cpp", "主力开发工程师"],
+          ["agent-reviewer-sec", "质量与安全审查官"],
+        ]);
+        const seen = new Set<string>();
+        for (const [id, originalName] of factoryNames) {
+          const old = this.getAgentProfile(id);
+          if (!old || old.name !== originalName) continue;
+          const connection = {provider: old.provider, modelId: old.modelId, baseUrl: old.baseUrl,
+            apiKey: old.apiKey, enabled: old.enabled, thinkingEnabled: old.thinkingEnabled,
+            cliCommand: old.cliCommand, cliArgs: old.cliArgs, maxSteps: old.maxSteps};
+          const key = JSON.stringify(connection);
+          if (!seen.has(key)) {
+            this.createAgentProfile({...connection, name: old.modelId});
+            seen.add(key);
+          }
+          this.db.prepare("INSERT INTO archived_model_presets VALUES(?)").run(id);
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
   }
 
@@ -265,6 +245,7 @@ export class QHarnessDb {
 
   private parseSession(row: Record<string, unknown>): SessionRecord {
     return {
+      preferredAgentId: row.preferred_agent_id == null ? undefined : String(row.preferred_agent_id) || null,
       revision: Number(row.revision ?? 0),
       workflow: row.workflow_json ? JSON.parse(String(row.workflow_json)) : undefined,
       id: String(row.id),
@@ -274,6 +255,10 @@ export class QHarnessDb {
       activeBranchName: String(row.active_branch_name),
       createdAt: Number(row.created_at),
     };
+  }
+  setReplyModel(sessionId: string, agentId: string | null): SessionRecord {
+    this.db.prepare("UPDATE sessions SET preferred_agent_id=? WHERE id=?").run(agentId ?? "", sessionId);
+    return this.getSession(sessionId)!;
   }
   taskMaterials(sessionId:string):string {
     return this.db.prepare("SELECT name,hash,contents FROM wb_attachments a WHERE session_id=? AND rowid=(SELECT max(rowid) FROM wb_attachments WHERE session_id=a.session_id AND name=a.name) ORDER BY name").all(sessionId).map(r=>"[附件 "+r.name+" sha256="+r.hash+"]\n"+r.contents).join("\n\n");
@@ -569,6 +554,7 @@ export class QHarnessDb {
       cliCommand: row.cli_command ? String(row.cli_command) : undefined,
       cliArgs: row.cli_args_json ? (JSON.parse(String(row.cli_args_json)) as string[]) : undefined,
       thinkingEnabled: Boolean(row.thinking_enabled),
+      reasoningEffort: isCodexReasoningEffort(row.reasoning_effort) ? row.reasoning_effort : undefined,
       maxSteps: Number(row.max_steps ?? 0),
       roles: JSON.parse(String(row.roles_json || "[]")) as AgentRole[],
       weight: Number(row.weight ?? 1),
@@ -582,8 +568,8 @@ export class QHarnessDb {
       .prepare(
         `INSERT INTO agent_profiles (
           id, name, enabled, provider, api_key, base_url, model_id, cli_command, cli_args_json,
-          thinking_enabled, max_steps, roles_json, weight, system_prompt_suffix, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          thinking_enabled, reasoning_effort, max_steps, roles_json, weight, system_prompt_suffix, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         agent.id,
@@ -596,6 +582,7 @@ export class QHarnessDb {
         agent.cliCommand ?? null,
         agent.cliArgs ? JSON.stringify(agent.cliArgs) : null,
         agent.thinkingEnabled ? 1 : 0,
+        agent.reasoningEffort ?? null,
         agent.maxSteps ?? 0,
         JSON.stringify(agent.roles),
         agent.weight,
@@ -606,7 +593,7 @@ export class QHarnessDb {
 
   listAgentProfiles(): AgentProfile[] {
     const rows = this.db
-      .prepare("SELECT * FROM agent_profiles ORDER BY created_at ASC")
+      .prepare("SELECT * FROM agent_profiles WHERE id NOT IN (SELECT profile_id FROM archived_model_presets) ORDER BY created_at ASC")
       .all() as Array<Record<string, unknown>>;
     return rows.map((r) => this.parseAgentProfile(r));
   }
@@ -619,7 +606,10 @@ export class QHarnessDb {
   }
 
   createAgentProfile(input: CreateAgentProfileInput): AgentProfile {
-    const roles = input.roles?.length ? input.roles : (["analyst"] as AgentRole[]);
+    if (input.reasoningEffort !== undefined && !isCodexReasoningEffort(input.reasoningEffort)) {
+      throw new Error("无效的 Codex effort。");
+    }
+    const roles = input.roles?.length ? input.roles : (["analyst", "developer", "reviewer", "arbiter"] as AgentRole[]);
     const profile: AgentProfile = {
       id: uuidv7(),
       name: input.name.trim() || "Unnamed Agent",
@@ -631,6 +621,7 @@ export class QHarnessDb {
       cliCommand: input.cliCommand?.trim() || undefined,
       cliArgs: input.cliArgs?.map((s) => s.trim()).filter(Boolean),
       thinkingEnabled: Boolean(input.thinkingEnabled),
+      reasoningEffort: input.provider === "openai-codex" ? input.reasoningEffort : undefined,
       maxSteps:
         typeof input.maxSteps === "number" && Number.isFinite(input.maxSteps)
           ? Math.max(0, Math.floor(input.maxSteps))
@@ -650,11 +641,15 @@ export class QHarnessDb {
   updateAgentProfile(id: string, partial: UpdateAgentProfileInput): AgentProfile {
     const prev = this.getAgentProfile(id);
     if (!prev) throw new Error(`Agent profile not found: ${id}`);
+    if (partial.reasoningEffort != null && !isCodexReasoningEffort(partial.reasoningEffort)) {
+      throw new Error("无效的 Codex effort。");
+    }
+    const provider = partial.provider ?? prev.provider;
     const next: AgentProfile = {
       id: prev.id,
       name: partial.name !== undefined ? partial.name.trim() || prev.name : prev.name,
       enabled: typeof partial.enabled === "boolean" ? partial.enabled : prev.enabled,
-      provider: partial.provider ?? prev.provider,
+      provider,
       apiKey: partial.clearApiKey
         ? ""
         : partial.apiKey && partial.apiKey.trim().length > 0
@@ -672,6 +667,9 @@ export class QHarnessDb {
         typeof partial.thinkingEnabled === "boolean"
           ? partial.thinkingEnabled
           : prev.thinkingEnabled,
+      reasoningEffort: provider === "openai-codex"
+        ? (partial.reasoningEffort === undefined ? prev.reasoningEffort : partial.reasoningEffort ?? undefined)
+        : undefined,
       maxSteps:
         typeof partial.maxSteps === "number" && Number.isFinite(partial.maxSteps)
           ? Math.max(0, Math.floor(partial.maxSteps))
@@ -693,7 +691,7 @@ export class QHarnessDb {
         `UPDATE agent_profiles SET
           name = ?, enabled = ?, provider = ?, api_key = ?, base_url = ?, model_id = ?,
           cli_command = ?, cli_args_json = ?,
-          thinking_enabled = ?, max_steps = ?, roles_json = ?, weight = ?, system_prompt_suffix = ?
+          thinking_enabled = ?, reasoning_effort = ?, max_steps = ?, roles_json = ?, weight = ?, system_prompt_suffix = ?
         WHERE id = ?`,
       )
       .run(
@@ -706,6 +704,7 @@ export class QHarnessDb {
         next.cliCommand ?? null,
         next.cliArgs ? JSON.stringify(next.cliArgs) : null,
         next.thinkingEnabled ? 1 : 0,
+        next.reasoningEffort ?? null,
         next.maxSteps ?? 0,
         JSON.stringify(next.roles),
         next.weight,

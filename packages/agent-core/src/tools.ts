@@ -168,11 +168,12 @@ export function createRuntimeTools(
   const listFilesTool: QToolDefinition = {
     declaration: {
       name: "list_files",
-      description: "List readable files (workspace and readonly zones) in the project, optionally under a prefix.",
+      description: "List a page of readable project files. Prefer a narrow directory prefix. Use the returned next offset to request more files when needed.",
       parameters: {
         type: "object",
         properties: {
           prefix: { type: "string", description: "Optional repo-relative directory prefix." },
+          offset: { type: "integer", minimum: 0, description: "Start offset (default 0)." },
         },
         additionalProperties: false,
       },
@@ -184,8 +185,13 @@ export function createRuntimeTools(
         branchOverrides,
         typeof args.prefix === "string" ? args.prefix : undefined,
       );
+      const offset = Number.isSafeInteger(args.offset) ? Math.max(0, Number(args.offset)) : 0;
+      const page = files.slice(offset, offset + 200);
+      const next = offset + page.length;
       return {
-        text: files.length > 0 ? files.join("\n") : "(no matching readable files)",
+        text: page.length === 0
+          ? "(no matching readable files on this page)"
+          : page.join("\n") + (next < files.length ? `\n\nShowing ${offset + 1}–${next} of ${files.length}. Next offset: ${next}.` : ""),
         isError: false,
       };
     },

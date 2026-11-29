@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import {
   CODEX_PRESET_MODELS,
+  createAgentRuntime,
   DEFAULT_CODEX_MODEL_ID,
   extractCodexAccountIdFromJwt,
   fetchLiveCodexModels,
@@ -89,6 +91,7 @@ describe("Codex subscription model catalog & live discovery", () => {
       contextWindow: 500000,
       maxTokens: 128000,
       reasoning: true,
+      reasoningEfforts: ["medium", "high"],
       description: "Live flagship coding model",
       source: "live",
     });
@@ -100,6 +103,37 @@ describe("Codex subscription model catalog & live discovery", () => {
       reasoning: true,
       source: "live",
     });
+  });
+
+  it("sends the selected Codex effort in the Responses request", async () => {
+    const credentials = new InMemoryCredentialStore();
+    await credentials.modify("openai-codex", async () => ({
+      type: "oauth",
+      access: makeFakeJwt({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } }),
+      refresh: "fixture",
+      expires: Date.now() + 3600_000,
+    }));
+    for (const effort of ["low", "xhigh"] as const) {
+      const rt = createAgentRuntime({
+        id: "codex-test", name: "Codex test", provider: "openai-codex", enabled: true,
+        modelId: "gpt-6.2-sol", baseUrl: "https://chatgpt.com/backend-api", thinkingEnabled: true,
+        reasoningEffort: effort, roles: [], weight: 1, createdAt: 0,
+        apiKey: "",
+      }, undefined, credentials);
+      let captured: unknown;
+      const stream = await rt.streamFn(rt.model, {
+        messages: [{ role: "user", content: "Short fixture prompt", timestamp: 0 }],
+      }, {
+        onPayload: payload => {
+          captured = payload;
+          throw new Error("Captured locally before sending");
+        },
+      });
+      expect((await stream.result()).errorMessage).toContain("Captured locally before sending");
+      expect(captured).toMatchObject({ input: expect.arrayContaining([
+        { type: "configuration_update", reasoning: { effort } },
+      ]) });
+    }
   });
 
   it("fetches live Codex models with expected headers/query and sanitizes errors without leaking tokens", async () => {

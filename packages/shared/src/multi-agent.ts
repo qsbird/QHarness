@@ -10,6 +10,13 @@ export type AgentProviderKind =
   | "google"
   | "agy-acp";
 
+export const CODEX_REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type CodexReasoningEffort = (typeof CODEX_REASONING_EFFORTS)[number];
+
+export function isCodexReasoningEffort(value: unknown): value is CodexReasoningEffort {
+  return CODEX_REASONING_EFFORTS.some(effort => effort === value);
+}
+
 export type AgentRole = "analyst" | "developer" | "reviewer" | "arbiter";
 
 export type ConsensusQuorumMode = "weighted" | "majority" | "unanimous";
@@ -17,6 +24,7 @@ export type ConsensusQuorumMode = "weighted" | "majority" | "unanimous";
 export type MultiAgentStage = "requirements" | "development" | "review";
 
 export interface AgentProfile {
+  lastTest?: ModelConnectionTest;
   id: string;
   name: string;
   enabled: boolean;
@@ -28,11 +36,20 @@ export interface AgentProfile {
   cliCommand?: string;
   cliArgs?: string[];
   thinkingEnabled: boolean;
+  reasoningEffort?: CodexReasoningEffort;
   maxSteps?: number;
   roles: AgentRole[];
   weight: number;
   systemPromptSuffix?: string;
   createdAt: number;
+}
+
+export interface ModelConnectionTest {
+  startedAt: number;
+  testedAt: number;
+  elapsedMs: number;
+  ok: boolean;
+  detail: string;
 }
 
 export type OAuthProviderId = "openai-codex";
@@ -69,6 +86,7 @@ export interface CodexModelOption {
   contextWindow?: number;
   maxTokens?: number;
   reasoning?: boolean;
+  reasoningEfforts?: CodexReasoningEffort[];
   description?: string;
   source: "live" | "catalog" | "legacy";
 }
@@ -84,13 +102,16 @@ export interface CodexModelListResponse {
 
 export type CreateAgentProfileInput = Omit<
   AgentProfile,
-  "id" | "createdAt" | "hasApiKey" | "apiKey"
+  "id" | "createdAt" | "hasApiKey" | "apiKey" | "roles" | "weight" | "lastTest"
 > & {
   apiKey?: string;
+  roles?: AgentRole[];
+  weight?: number;
 };
 
-export type UpdateAgentProfileInput = Partial<CreateAgentProfileInput> & {
+export type UpdateAgentProfileInput = Partial<Omit<CreateAgentProfileInput, "reasoningEffort">> & {
   clearApiKey?: boolean;
+  reasoningEffort?: CodexReasoningEffort | null;
 };
 
 export interface RequirementProposal {
