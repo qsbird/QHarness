@@ -22,6 +22,7 @@ test('manual saves coalesce and read a fixed snapshot; external switch follows o
     git('config', 'commit.gpgsign', 'false');
     const file = path.join(cwd, 'counter.txt');
     writeFileSync(file, 'initial');
+    writeFileSync(path.join(cwd, '.gitignore'), '/build/\n');
     git('add', '.');
     git('commit', '-qm', 'initial');
     const runtime = await ModelRuntime.create({
@@ -59,6 +60,12 @@ test('manual saves coalesce and read a fixed snapshot; external switch follows o
     };
     app = await Harness.open(cwd, options);
     await assert.rejects(Harness.open(cwd, options), /写锁/);
+    const initial = app.active();
+    mkdirSync(path.join(cwd, 'build'));
+    writeFileSync(path.join(cwd, 'build', 'result.bin'), 'local build');
+    await app.syncWorkspace();
+    assert.deepEqual(app.active(), initial);
+    assert.equal(app.turns().length, 1);
     await app.send('original question');
     const a = app.active();
     await app.activate(a.turnId, 'after', { forceFork: true });

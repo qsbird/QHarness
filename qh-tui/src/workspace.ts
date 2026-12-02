@@ -1,22 +1,17 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { GitFiles } from "./git-files.js";
+import { GitWorktree } from "./git-scope.js";
+import { upgradeLegacySnapshot, validateLegacySnapshot } from "./legacy-snapshots.js";
 import { execFileSync } from "node:child_process";
 
-type LinkType = "file" | "dir" | "junction";
-type BaseEntry = { path: string; mode: number };
-export type SnapshotEntry =
-  | (BaseEntry & { kind: "directory" })
-  | (BaseEntry & { kind: "file"; hash: string })
-  | (BaseEntry & { kind: "link"; target: string; linkType: LinkType });
 export interface Snapshot {
   id: string;
   head: string;
   indexTree: string;
-  entries: SnapshotEntry[];
+  worktree: string;
 }
-const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
-const validHash = /^[a-f0-9]{64}$/;
+type Trees = Omit<Snapshot, "id">;
 const gitOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 function within(dir: string, item: string) {
   const rel = path.relative(dir, item);
@@ -41,35 +36,6 @@ function validName(rel: string) {
     throw new Error("非法的快照路径: " + rel);
   }
 }
-function stableMark(stat: fs.BigIntStats): string {
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.mode].join(":");
-}
-function winLinkType(filename: string): LinkType {
-  if (process.platform !== "win32") return "file"; // POSIX symlinks do not distinguish file from directory.
-  const script = "$ErrorActionPreference='Stop'; $i=Get-Item -Force -LiteralPath $env:QH_LINK_PATH; " +
-    "if($i.LinkType -eq 'Junction'){'junction'} elseif($i.LinkType -ne 'SymbolicLink'){throw 'Unsupported reparse point'} " +
-    "elseif($i.Attributes -band [IO.FileAttributes]::Directory){'dir'} else {'file'}";
-  const type = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-    encoding: "utf8", windowsHide: true, env: { ...process.env, QH_LINK_PATH: filename },
-  }).trim();
-  if (type !== "file" && type !== "dir" && type !== "junction") throw new Error("无法识别链接: " + filename);
-  return type;
-}
-function writeAll(fd: number, chunk: Buffer) {
-  let offset = 0;
-  while (offset < chunk.length) offset += fs.writeSync(fd, chunk, offset, chunk.length - offset, null);
-}
-function streamBytes(fd: number, receive: (bytes: Buffer) => void) {
-  const buffer = Buffer.allocUnsafe(256 * 1024);
-  for (;;) {
-    const length = fs.readSync(fd, buffer, 0, buffer.length, null);
-    if (!length) return;
-    receive(buffer.subarray(0, length));
-  }
-}
-function fingerprint(s: Omit<Snapshot, "id">) {
-  return digest(JSON.stringify([s.head, s.indexTree, s.entries]));
-}
 const evidenceFileLimit = 64 * 1024;
 const evidenceTurnLimit = 512 * 1024;
 function changedLines(oldText: string, newText: string): string {
@@ -86,21 +52,16 @@ function changedLines(oldText: string, newText: string): string {
     ...after.slice(start, after.length - end).map(line => "+" + line),
   ].join("\n");
 }
-function closeFileSafely(tmp: string, write: (fd: number) => void) {
-  const fd = fs.openSync(tmp, "wx", 0o600);
-  try { write(fd); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-}
-
-/** Git owns HEAD and the ordinary index. The external content store owns the exact working bytes. */
+// The working tree and the real index are independent trees in a private Git commit.
 export class Workspace {
   readonly root: string;
   readonly storage: string;
   private readonly gitDir: string;
   private readonly env: NodeJS.ProcessEnv;
-  private readonly files = new Map<string, { mark: string; hash: string }>();
-  private readonly links = new Map<string, { mark: string; type: LinkType }>();
-  private readonly pinned = new Set<string>();
-  private readonly verifiedObjects = new Map<string, string>();
+  private readonly work: GitWorktree;
+  private readonly blobs: GitFiles;
+  private readonly images = new Map<string, Snapshot>();
+  private readonly states = new Map<string, Snapshot>();
 
   constructor(root: string, storage: string) {
     this.root = fs.realpathSync.native(path.resolve(root));
@@ -114,7 +75,9 @@ export class Workspace {
     const top = fs.realpathSync.native(this.git("rev-parse", "--show-toplevel"));
     if (path.relative(top, this.root) !== "") throw new Error("请选择 Git 工作区根目录: " + top);
     this.gitDir = this.git("rev-parse", "--absolute-git-dir");
-    for (const name of ["objects", "manifests", "no-hooks"]) fs.mkdirSync(path.join(this.storage, name), { recursive: true });
+    fs.mkdirSync(this.storage, { recursive: true });
+    this.work = new GitWorktree(this.root, this.env, this.storage);
+    this.blobs = new GitFiles(this.root, this.env);
   }
   private git(...args: string[]): string {
     return execFileSync("git", ["-c", "core.hooksPath=" + path.join(this.storage, "no-hooks"), ...args], {
@@ -158,102 +121,63 @@ export class Workspace {
     const reasons = this.blockers();
     if (reasons.length) throw new Error(reasons.join(" / "));
   }
-  private object(hash: string) {
-    if (!validHash.test(hash)) throw new Error("无效内容标识");
-    return path.join(this.storage, "objects", hash.slice(0, 2), hash.slice(2));
-  }
-  private storeFile(filename: string, stat: fs.BigIntStats): string {
-    const mark = stableMark(stat);
-    const cached = this.files.get(filename);
-    if (cached?.mark === mark && fs.existsSync(this.object(cached.hash))) return cached.hash;
-    const tmp = path.join(this.storage, "objects", "." + randomUUID());
-    try {
-      const hash = createHash("sha256");
-      closeFileSafely(tmp, output => {
-        const input = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-        try {
-          if (stableMark(fs.fstatSync(input, { bigint: true })) !== mark) throw new Error("快照采集中发生修改: " + filename);
-          streamBytes(input, bytes => { hash.update(bytes); writeAll(output, bytes); });
-          if (stableMark(fs.lstatSync(filename, { bigint: true })) !== mark) throw new Error("快照采集中发生修改: " + filename);
-        } finally { fs.closeSync(input); }
-      });
-      const result = hash.digest("hex");
-      const dest = this.object(result);
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      if (!fs.existsSync(dest)) fs.renameSync(tmp, dest);
-      this.files.set(filename, { mark, hash: result });
-      return result;
-    } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
-  }
-  private collect(): SnapshotEntry[] {
-    const entries: SnapshotEntry[] = [];
-    const visit = (dir: string) => {
-      const absolute = path.join(this.root, dir);
-      if (!fs.lstatSync(absolute).isDirectory()) throw new Error("快照目录已改变: " + dir);
-      const before = fs.lstatSync(absolute, { bigint: true });
-      for (const name of fs.readdirSync(absolute).sort()) {
-        const rel = dir ? dir + "/" + name : name;
-        if (name.toLowerCase() === ".git") {
-          if (dir) throw new Error("项目包含嵌套 Git 工作区: " + dir);
-          continue;
-        }
-        validName(rel);
-        const full = path.join(this.root, rel);
-        const st = fs.lstatSync(full, { bigint: true });
-        const mode = Number(st.mode) & 0o777;
-        if (st.isSymbolicLink()) {
-          const mark = stableMark(st);
-          const cached = this.links.get(full);
-          const type = cached?.mark === mark ? cached.type : winLinkType(full);
-          this.links.set(full, { mark, type });
-          entries.push({ path: rel, mode, kind: "link", target: fs.readlinkSync(full), linkType: type });
-        } else if (st.isDirectory()) {
-          entries.push({ path: rel, mode, kind: "directory" });
-          visit(rel);
-        } else if (st.isFile()) {
-          entries.push({ path: rel, mode, kind: "file", hash: this.storeFile(full, st) });
-        } else throw new Error("不支持此文件类型: " + rel);
-      }
-      const after = fs.lstatSync(absolute, { bigint: true });
-      if (before.mtimeNs !== after.mtimeNs || before.ino !== after.ino || !after.isDirectory()) throw new Error("采集期间目录已改变: " + absolute);
+  private save(trees: Trees): Snapshot {
+    const { head, indexTree, worktree } = trees;
+    const key = [head, indexTree, worktree].join("/");
+    const cached = this.states.get(key);
+    if (cached) return cached;
+    // Deterministic, stash-shaped bookkeeping. The second parent preserves the actual index.
+    // No author configuration, branch update, reflog entry on HEAD, or user stash is required.
+    const env = {
+      ...this.env, GIT_AUTHOR_NAME: "QHarness", GIT_AUTHOR_EMAIL: "local@qharness.invalid",
+      GIT_COMMITTER_NAME: "QHarness", GIT_COMMITTER_EMAIL: "local@qharness.invalid",
+      GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
     };
-    visit("");
-    return entries;
-  }
-  private pin(kind: string, oid: string) {
-    const ref = "refs/qharness/" + kind + "/" + oid;
-    if (!this.pinned.has(ref)) {
-      this.git("update-ref", ref, oid);
-      this.pinned.add(ref);
-    }
+    const commit = (args: string[]) => execFileSync("git", ["-c", "commit.gpgSign=false", "commit-tree", ...args], {
+      cwd: this.root, env, encoding: "utf8", windowsHide: true,
+    }).trim();
+    const staged = commit([indexTree, "-p", head, "-m", "QHarness index"]);
+    const id = commit([worktree, "-p", head, "-p", staged, "-m", "QHarness round"]);
+    this.git("update-ref", "refs/qharness/rounds/" + id, id);
+    const s = { id, head, indexTree, worktree };
+    this.states.set(key, s);
+    this.images.set(id, s);
+    return s;
   }
   capture(): Snapshot {
     this.guard();
     const ref = this.branch();
     const head = this.git("rev-parse", "HEAD");
     const indexTree = this.git("write-tree");
-    const entries = this.collect();
-    if (this.branch() !== ref || this.git("rev-parse", "HEAD") !== head || this.git("write-tree") !== indexTree) throw new Error("采集期间 Git 状态已变化");
-    const id = fingerprint({ head, indexTree, entries });
-    const snapshot = { id, head, indexTree, entries };
-    this.pin("commits", head);
-    this.pin("indexes", indexTree);
-    const dest = path.join(this.storage, "manifests", id + ".json");
-    if (!fs.existsSync(dest)) {
-      const tmp = dest + "." + randomUUID();
-      try {
-        closeFileSafely(tmp, fd => fs.writeFileSync(fd, JSON.stringify(snapshot)));
-        fs.renameSync(tmp, dest);
-      } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
-    }
-    return snapshot;
+    const worktree = this.work.capture(indexTree);
+    if (this.branch() !== ref || this.git("rev-parse", "HEAD") !== head || this.git("write-tree") !== indexTree)
+      throw new Error("采集期间 Git 状态已变化");
+    return this.save({ head, indexTree, worktree });
   }
   load(id: string): Snapshot {
-    if (!validHash.test(id)) throw new Error("无效快照标识");
-    const s: Snapshot = JSON.parse(fs.readFileSync(path.join(this.storage, "manifests", id + ".json"), "utf8"));
-    if (s.id !== id || !gitOid.test(s.head) || !gitOid.test(s.indexTree) || fingerprint(s) !== id) throw new Error("快照清单已损坏: " + id);
-    for (const entry of s.entries) validName(entry.path);
+    if (!gitOid.test(id)) throw new Error("无效的 Git 轮次标识");
+    const cached = this.images.get(id);
+    if (cached) return cached;
+    const manifest = path.join(this.storage, "manifests", id + ".json");
+    if (id.length === 64 && fs.existsSync(manifest)) {
+      const legacy = validateLegacySnapshot(id, JSON.parse(fs.readFileSync(manifest, "utf8")));
+      const s = upgradeLegacySnapshot(this.root, this.storage, legacy, trees => this.save(trees), oid => this.load(oid));
+      this.images.set(id, s);
+      return s;
+    }
+    // Resolve only a QHarness-owned, reachable ref; do not interpret user input as a revision expression.
+    const ref = "refs/qharness/rounds/" + id;
+    const output = this.git("rev-parse", "--verify", ref + "^{commit}");
+    if (output !== id) throw new Error("轮次 Git 引用损坏: " + id);
+    const [head, indexTree, worktree] = this.git("rev-parse", id + "^1", id + "^2^{tree}", id + "^{tree}").split(/\r?\n/);
+    if (![head, indexTree, worktree].every(value => gitOid.test(value))) throw new Error("轮次缺少 Git 对象: " + id);
+    const s = { id, head, indexTree, worktree };
+    this.images.set(id, s);
+    this.states.set([head, indexTree, worktree].join("/"), s);
     return s;
+  }
+  checkRestorePaths(from: Snapshot, to: Snapshot): void {
+    this.work.checkRestorePaths(from.worktree, to.worktree);
   }
   checkout(ref: string, requested: Snapshot, create: boolean): void {
     this.guard();
@@ -275,193 +199,84 @@ export class Workspace {
     this.git("symbolic-ref", "-m", "qharness: activate " + ref, "HEAD", fullRef);
     if (this.git("rev-parse", "HEAD") !== head) throw new Error("切换期间 Git 分支已变化");
   }
-  private target(rel: string): string {
-    validName(rel);
-    if (!fs.lstatSync(this.root).isDirectory()) throw new Error("项目根目录已改变");
-    const absolute = path.resolve(this.root, rel);
-    if (!within(this.root, absolute) || absolute === this.root) throw new Error("项目路径越界: " + rel);
-    for (let parent = path.dirname(absolute); parent !== this.root; parent = path.dirname(parent)) {
-      if (!fs.lstatSync(parent).isDirectory()) throw new Error("目录变为链接或文件: " + parent);
-    }
-    return absolute;
-  }
-  private verifyEntry(dst: string, expected: SnapshotEntry | undefined) {
-    const st = fs.lstatSync(dst, { bigint: true, throwIfNoEntry: false });
-    if (!expected && !st) return;
-    const changed = () => new Error("恢复期间检测到新的外部改动，已暂停: " + dst);
-    if (!st || !expected || (Number(st.mode) & 0o777) !== expected.mode) throw changed();
-    if (expected.kind === "file" && (!st.isFile() || this.storeFile(dst, st) !== expected.hash)) throw changed();
-    if (expected.kind === "directory" && !st.isDirectory()) throw changed();
-    if (expected.kind === "link" && (!st.isSymbolicLink() || fs.readlinkSync(dst) !== expected.target)) throw changed();
-  }
-  private install(e: SnapshotEntry, previous: SnapshotEntry | undefined) {
-    const dst = this.target(e.path);
-    if (e.kind === "directory") {
-      this.verifyEntry(dst, previous);
-      if (!previous) fs.mkdirSync(dst);
-      return;
-    }
-    if (e.kind === "link") {
-      this.verifyEntry(dst, previous);
-      fs.symlinkSync(e.target, dst, e.linkType);
-      return;
-    }
-    // Replace directory entries atomically so restoring one hard link cannot change data outside the project.
-    const tmp = path.join(path.dirname(dst), ".qh-write-" + randomUUID());
-    try {
-      closeFileSafely(tmp, out => {
-        const hash = createHash("sha256");
-        const input = fs.openSync(this.object(e.hash), "r");
-        try { streamBytes(input, bytes => { hash.update(bytes); writeAll(out, bytes); }); }
-        finally { fs.closeSync(input); }
-        if (hash.digest("hex") !== e.hash) throw new Error("快照文件内容损坏: " + e.path);
-      });
-      fs.chmodSync(tmp, e.mode);
-      this.verifyEntry(dst, previous);
-      if (process.platform === "win32" && previous?.kind === "file" && (previous.mode & 0o200) === 0) {
-        // MoveFileEx cannot replace a read-only destination. Remove this verified directory
-        // entry first and refuse to overwrite any editor file created during that short gap.
-        fs.unlinkSync(dst);
-        fs.copyFileSync(tmp, dst, fs.constants.COPYFILE_EXCL);
-        fs.chmodSync(dst, e.mode);
-      } else {
-        fs.renameSync(tmp, dst);
-      }
-    } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
-  }
   restore(requested: Snapshot, midpoint?: () => void, expectedWorktree?: Snapshot): void {
     this.guard();
-    const s = this.load(requested.id);
-    if (this.git("rev-parse", "HEAD") !== s.head) throw new Error("恢复文件前需要激活目标 Git 提交");
-    const current = this.collect();
-    const initialIndex = this.git("write-tree");
-    // checkout changes only the symbolic HEAD; at this boundary the old files and index must still match.
-    if (expectedWorktree && (initialIndex !== expectedWorktree.indexTree || JSON.stringify(current) !== JSON.stringify(expectedWorktree.entries))) {
+    const target = this.load(requested.id);
+    if (this.git("rev-parse", "HEAD") !== target.head) throw new Error("恢复文件前需要激活目标 Git 提交");
+    const index = this.git("write-tree");
+    const current = this.work.capture(index);
+    if (expectedWorktree && (current !== expectedWorktree.worktree || index !== expectedWorktree.indexTree))
       throw new Error("切换后有外部修改，已保留现场并暂停恢复");
-    }
-    for (const e of s.entries) {
-      if (e.kind === "file" && !fs.existsSync(this.object(e.hash))) throw new Error("缺少快照文件: " + e.path);
-    }
-    const from = new Map(current.map(e => [e.path, e]));
-    const to = new Map(s.entries.map(e => [e.path, e]));
-    const ops: Array<() => void> = [];
-    for (const old of current.slice().reverse()) {
-      const e = to.get(old.path);
-      if (e && old.kind === e.kind && (old.kind !== "link" || JSON.stringify(e) === JSON.stringify(old))) continue;
-      ops.push(() => {
-        const dst = this.target(old.path);
-        this.verifyEntry(dst, old);
-        if (old.kind === "directory") fs.rmdirSync(dst);
-        else fs.unlinkSync(dst);
-      });
-      from.delete(old.path);
-    }
-    for (const e of s.entries) {
-      const old = from.get(e.path);
-      if (!old || JSON.stringify(old) !== JSON.stringify(e)) ops.push(() => this.install(e, old));
-    }
-    ops.push(() => {
-      if (this.git("rev-parse", "HEAD") !== s.head || this.git("write-tree") !== initialIndex) throw new Error("恢复期间 Git 状态已变化");
-      this.git("read-tree", s.indexTree);
-    });
-    for (let i = 0; i < ops.length; i++) {
-      ops[i]!();
-      if (i === Math.floor((ops.length - 1) / 2)) midpoint?.();
-    }
-    for (const e of s.entries.slice().reverse()) {
-      if (e.kind === "directory" && from.get(e.path)?.mode !== e.mode) fs.chmodSync(this.target(e.path), e.mode);
-    }
-    if (this.capture().id !== s.id) throw new Error("恢复校验失败，请检查磁盘和 Git 状态");
+    this.work.restore(current, target.worktree, midpoint);
+    if (this.git("rev-parse", "HEAD") !== target.head || this.git("write-tree") !== index)
+      throw new Error("恢复期间 Git 状态已变化");
+    if (index !== target.indexTree) this.git("read-tree", "-m", "-i", target.indexTree);
+    if (this.capture().id !== target.id) throw new Error("恢复校验失败，请检查磁盘和 Git 状态");
+  }
+  private fileBlob(s: Snapshot, name: string): string {
+    const result = this.git("ls-tree", "-z", s.worktree, "--", ":(literal)" + name);
+    const end = result.indexOf("\t");
+    const [mode, type, oid] = result.slice(0, end).split(" ");
+    if (end < 0 || result.slice(end + 1) !== name + "\0" || !/^100(644|755)$/.test(mode) || type !== "blob" || !gitOid.test(oid))
+      throw new Error("该轮次没有这个普通文件: " + name);
+    return oid;
   }
   read(snapshot: Snapshot, rel: string, offset = 0, limit = 48 * 1024): string {
     const name = rel.split(path.sep).join("/");
     validName(name);
-    const e = snapshot.entries.find(item => item.path === name);
-    if (e?.kind !== "file") throw new Error("该快照没有这个普通文件: " + name);
-    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit <= 0 || limit > 256 * 1024) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit <= 0 || limit > 256 * 1024)
       throw new Error("offset 需要为非负字节位置，limit 为 1 至 262144 字节");
+    const oid = this.fileBlob(snapshot, name);
+    const { bytes, size } = this.blobs.readPage(oid, offset, limit + 4);
+    if (offset > size) throw new Error("offset 超出文件长度");
+    if (bytes.includes(0)) throw new Error("二进制文件: " + name);
+    let end = Math.min(limit, bytes.length);
+    while (end > 0 && end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
+    if (!end && bytes.length) {
+      end = 1;
+      while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end++;
     }
-    const input = fs.openSync(this.object(e.hash), "r");
-    try {
-      const stat = fs.fstatSync(input, { bigint: true });
-      const size = Number(stat.size);
-      if (offset > size) throw new Error("offset 超出文件长度");
-      const page = Buffer.allocUnsafe(Math.min(size - offset, limit + 4));
-      let read = 0;
-      while (read < page.length) {
-        const count = fs.readSync(input, page, read, page.length - read, offset + read);
-        if (!count) throw new Error("快照文件读取中断: " + name);
-        read += count;
-      }
-      if (page.includes(0)) throw new Error("二进制文件: " + name);
-      let end = Math.min(limit, read);
-      // Leave a complete UTF-8 character for the next page, even when the limit is one byte.
-      while (end > 0 && end < read && (page[end]! & 0xc0) === 0x80) end--;
-      if (!end && read) {
-        end = 1;
-        while (end < read && (page[end]! & 0xc0) === 0x80) end++;
-      }
-      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(page.subarray(0, end));
-      const mark = stableMark(stat);
-      if (this.verifiedObjects.get(e.hash) !== mark) {
-        const hash = createHash("sha256");
-        streamBytes(input, chunk => hash.update(chunk));
-        if (hash.digest("hex") !== e.hash) throw new Error("快照文件已损坏: " + name);
-        this.verifiedObjects.set(e.hash, mark);
-      }
-      return offset + end < size ? text + "\n[下一页 offset=" + (offset + end) + "，总字节=" + size + "]" : text;
-    } finally { fs.closeSync(input); }
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, end));
+    return offset + end < size ? text + "\n[下一页 offset=" + (offset + end) + "，总字节=" + size + "]" : text;
+  }
+  private differences(before: string, after: string) {
+    const records: { path: string; oldMode: string; mode: string; oldOid: string; oid: string }[] = [];
+    if (before === after) return records;
+    const diff = this.git("diff-tree", "--no-commit-id", "--no-renames", "--no-abbrev", "-r", "--raw", "-z", before, after).split("\0");
+    for (let i = 0; i + 1 < diff.length && diff[i]; i += 2) {
+      const [oldMode, mode, oldOid, oid] = diff[i].slice(1).split(" ");
+      records.push({ path: diff[i + 1], oldMode, mode, oldOid, oid });
+    }
+    return records;
   }
   changes(before: Snapshot, after: Snapshot): string[] {
-    const old = new Map(before.entries.map(e => [e.path, JSON.stringify(e)]));
-    const changed: string[] = [];
-    for (const e of after.entries) {
-      if (old.get(e.path) !== JSON.stringify(e)) changed.push(e.path);
-      old.delete(e.path);
-    }
-    return [...changed, ...old.keys()].sort();
+    return this.differences(before.worktree, after.worktree).map(e => e.path);
   }
-  /** Emit every changed path and object ID. Bound source excerpts, never load a large binary to classify it. */
+  private smallText(mode: string, oid: string): string | null {
+    if (mode === "000000") return "";
+    if (!mode.startsWith("100") || this.blobs.size(oid) > evidenceFileLimit) return null;
+    const { bytes } = this.blobs.readPage(oid, 0, evidenceFileLimit);
+    if (bytes.includes(0)) return null;
+    try { return new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(bytes); }
+    catch { return null; }
+  }
   describeChanges(before: Snapshot, after: Snapshot): string {
-    const lines = ["快照 " + before.id + " → " + after.id];
+    const lines = ["Git 轮次 " + before.id + " → " + after.id];
     if (before.head !== after.head) lines.push("Git HEAD " + before.head + " → " + after.head);
     if (before.indexTree !== after.indexTree) {
       lines.push("暂存树 " + before.indexTree + " → " + after.indexTree);
-      const diff = this.git("diff-tree", "--no-commit-id", "--no-renames", "--no-abbrev", "-r", "--raw", "-z", before.indexTree, after.indexTree).split("\0");
-      for (let i = 0; i + 1 < diff.length && diff[i]; i += 2) {
-        lines.push("暂存变化 " + JSON.stringify(diff[i + 1]) + " " + diff[i]);
-      }
+      for (const e of this.differences(before.indexTree, after.indexTree))
+        lines.push("暂存变化 " + JSON.stringify(e.path) + " " + e.oldOid + " → " + e.oid);
     }
-    const old = new Map(before.entries.map(e => [e.path, e]));
-    const updated = new Map(after.entries.map(e => [e.path, e]));
     let budget = evidenceTurnLimit;
-    const description = (e: SnapshotEntry | undefined) => {
-      if (!e) return "不存在";
-      if (e.kind === "directory") return "目录 " + e.mode.toString(8);
-      if (e.kind === "link") return e.linkType + " 链接 " + JSON.stringify(e.target);
-      return "文件 " + e.mode.toString(8) + " sha256:" + e.hash;
-    };
-    const smallText = (e: SnapshotEntry | undefined): string | null => {
-      if (!e || e.kind !== "file") return "";
-      const object = this.object(e.hash);
-      if (fs.statSync(object).size > evidenceFileLimit) return null;
-      const data = fs.readFileSync(object);
-      if (digest(data) !== e.hash) throw new Error("快照文件已损坏: " + e.path);
-      if (data.includes(0)) return null;
-      try { return new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(data); }
-      catch { return null; }
-    };
-    for (const name of this.changes(before, after)) {
-      const a = old.get(name), b = updated.get(name);
-      lines.push("路径 " + JSON.stringify(name) + " " + description(a) + " → " + description(b));
-      if (a?.kind !== "file" && b?.kind !== "file") continue;
-      if (a?.kind === "file" && b?.kind === "file" && a.hash === b.hash) continue;
-      if (!budget) { lines.push("[文本见对应快照，本轮摘录已达上限]"); continue; }
-      const prior = smallText(a), next = smallText(b);
-      if (prior === null || next === null) { lines.push("[二进制或大文件，内容见对应快照]"); continue; }
-      const excerpt = changedLines(prior, next);
-      const size = Buffer.byteLength(excerpt);
-      if (size > budget) { lines.push("[文本见对应快照，本轮摘录已达上限]"); budget = 0; }
+    for (const e of this.differences(before.worktree, after.worktree)) {
+      lines.push("路径 " + JSON.stringify(e.path) + " " + e.oldMode + " " + e.oldOid + " → " + e.mode + " " + e.oid);
+      if (e.oldOid === e.oid) continue;
+      if (!budget) { lines.push("[文本见对应轮次，本轮摘录已达上限]"); continue; }
+      const old = this.smallText(e.oldMode, e.oldOid), next = this.smallText(e.mode, e.oid);
+      if (old === null || next === null) { lines.push("[链接、二进制或大文件，内容见对应 Git 对象]"); continue; }
+      const excerpt = changedLines(old, next), size = Buffer.byteLength(excerpt);
+      if (size > budget) { lines.push("[文本见对应轮次，本轮摘录已达上限]"); budget = 0; }
       else { lines.push(excerpt); budget -= size; }
     }
     return lines.join("\n");

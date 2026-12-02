@@ -36,7 +36,7 @@ function fixture(t: { after(fn: () => void): void }) {
 }
 
 test("full staged and unstaged state roundtrips through a normal commit on B and git gc", t => {
-  const { workspace: w, git, root, put } = fixture(t);
+  const { workspace: w, git, root, tmp, put } = fixture(t);
   put("src", "index-only");
   git("add", "src");
   put("src", "worktree-only");
@@ -44,6 +44,13 @@ test("full staged and unstaged state roundtrips through a normal commit on B and
   put("build/cache", Buffer.from([0, 8, 255, 128]));
   fs.mkdirSync(path.join(root, "empty"));
   const a3 = w.capture();
+  assert.equal(git("show", a3.id + ":src"), "worktree-only");
+  assert.equal(git("show", a3.id + "^2:src"), "index-only");
+  assert.equal(git("rev-parse", a3.id + "^1"), a3.head);
+  assert.equal(git("ls-tree", "-r", "--name-only", a3.id, "--", "build"), "");
+  assert.equal(fs.existsSync(path.join(tmp, "store", "objects")), false);
+  assert.equal(fs.existsSync(path.join(tmp, "store", "manifests")), false);
+  put("build/cache", "new local build");
   assert.equal(w.capture().id, a3.id);
   put("src", "c8");
   git("add", "src");
@@ -58,7 +65,7 @@ test("full staged and unstaged state roundtrips through a normal commit on B and
   assert.equal(w.read(a3, "src"), "worktree-only");
   assert.equal(w.capture().id, a3.id);
   assert.equal(fs.existsSync(path.join(root, "only-on-A")), false);
-  assert.deepEqual(fs.readFileSync(path.join(root, "build/cache")), Buffer.from([0, 8, 255, 128]));
+  assert.equal(fs.readFileSync(path.join(root, "build/cache"), "utf8"), "new local build");
   git("commit", "-qm", "normal B commit");
   assert.equal(git("rev-parse", "HEAD^"), a3.head);
   assert.equal(git("rev-parse", "A"), a8.head);
@@ -86,11 +93,12 @@ test("a failed restore can snapshot mixed state and restore later", t => {
   assert.equal(w.read(mixed, "new third party"), "manual");
 });
 
-test("a junction or directory symlink never modifies its external target", t => {
+test("an ignored junction is left in place when restoring code", t => {
   const { workspace: w, tmp, root, put } = fixture(t);
   const outer = path.join(tmp, "other");
   fs.mkdirSync(outer);
   fs.writeFileSync(path.join(outer, "secret"), "keep");
+  put(".gitignore", "/dir/\n");
   try { fs.symlinkSync(outer, path.join(root, "dir"), process.platform === "win32" ? "junction" : "dir"); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
@@ -98,15 +106,12 @@ test("a junction or directory symlink never modifies its external target", t => 
     return;
   }
   const linked = w.capture();
-  fs.unlinkSync(path.join(root, "dir"));
-  put("dir/secret", "inside");
-  const plain = w.capture();
+  put("src", "new code");
   w.restore(linked);
   assert.equal(fs.lstatSync(path.join(root, "dir")).isSymbolicLink(), true);
   assert.throws(() => w.read(linked, "dir/secret"));
-  w.restore(plain);
   assert.equal(fs.readFileSync(path.join(outer, "secret"), "utf8"), "keep");
-  assert.equal(fs.readFileSync(path.join(root, "dir/secret"), "utf8"), "inside");
+  assert.equal(fs.readFileSync(path.join(root, "src"), "utf8"), "c3");
 });
 
 test("an IDE write between checkout and restore is preserved", t => {
@@ -120,19 +125,16 @@ test("an IDE write between checkout and restore is preserved", t => {
   assert.equal(fs.readFileSync(path.join(root, "src"), "utf8"), "fresh external edit");
 });
 
-test("restore read-only file content and attributes", t => {
+test("Git checkout honors attributes while historical reads use canonical Git blobs", t => {
   const { workspace: w, root, put } = fixture(t);
-  const file = path.join(root, "read-only.txt");
-  put("read-only.txt", "first");
-  fs.chmodSync(file, 0o444);
+  const file = path.join(root, "source.txt");
+  put(".gitattributes", "*.txt text eol=crlf\n");
+  put("source.txt", "first\r\n");
   const first = w.capture();
-  fs.chmodSync(file, 0o644);
-  put("read-only.txt", "second");
-  fs.chmodSync(file, 0o444);
+  put("source.txt", "second\r\n");
   w.restore(first);
-  assert.equal(fs.readFileSync(file, "utf8"), "first");
-  assert.equal(fs.statSync(file).mode & 0o200, 0);
-  fs.chmodSync(file, 0o644);
+  assert.equal(fs.readFileSync(file, "utf8"), "first\r\n");
+  assert.equal(w.read(first, "source.txt"), "first\n");
 });
 
 test("snapshot reads bound memory and preserve multi-byte characters across pages", t => {
@@ -150,12 +152,14 @@ test("merge evidence includes fixed code hunks, stage-only changes and binary re
   put("src", "header\nretry=3\nfooter\n");
   git("add", "src");
   put("build/cache", Buffer.from([0, 255, 128, 10]));
+  put("data.bin", Buffer.from([0, 255, 128, 10]));
   const b = w.capture();
   put("src", "live edits must never leak into the review");
   const description = w.describeChanges(a, b);
   assert.match(description, /-retry=1\n\+retry=3/);
   assert.match(description, /暂存变化 "src"/);
-  assert.match(description, /"build\/cache".*sha256:[a-f0-9]{64}/);
+  assert.match(description, /"data\.bin".*100644 [a-f0-9]{40,64}/);
+  assert.doesNotMatch(description, /build\/cache/);
   assert.doesNotMatch(description, /live edits|header|footer/);
 });
 

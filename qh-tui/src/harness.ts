@@ -271,7 +271,7 @@ export class Harness {
     if (!this.issue()) await this.pi.navigate(this.active().anchor);
   }
   private matches(pos: Position, s: Snapshot) {
-    return this.ws.branch() === pos.ref && pos.snapshot === s.id;
+    return this.ws.branch() === pos.ref && this.ws.load(pos.snapshot).id === s.id;
   }
   private hold(reason: string, snapshot: Snapshot) {
     this.set('hold', { reason, snapshot: snapshot.id, ref: this.ws.branch() } satisfies Hold);
@@ -533,10 +533,11 @@ export class Harness {
     if (from.turnId === to.turnId && from.pathId === to.pathId && this.matches(to, source)) return;
     const job: SwitchJob = { from, to, branch };
     const target = this.ws.load(to.snapshot);
+    this.ws.checkRestorePaths(source, target);
     this.set('switch', job);
     this.ws.checkout(branch.ref, target, !branch.materialized);
     this.opts.fault?.('after-ref');
-    this.ws.restore(target, () => this.opts.fault?.('during-restore'), source);
+    this.ws.restore(target, this.opts.fault ? () => this.opts.fault!('during-restore') : undefined, source);
     if (!this.matches(to, this.ws.capture())) throw Error('代码与 Git 状态校验失败，请恢复切换操作');
     await this.finishSwitch(job);
   }
@@ -574,7 +575,7 @@ export class Harness {
 
   /** Give a mixed/foreign working tree a permanent, selectable recovery point before replacing it. */
   private preserve(snapshot: Snapshot, parent: Turn) {
-    if (snapshot.id === parent.after) return;
+    if (snapshot.id === this.ws.load(parent.after).id) return;
     const id =
       'saved-' +
       createHash('sha256')
@@ -676,6 +677,7 @@ export class Harness {
       if ((actualHead && actualHead !== snap.head) || (!actualHead && b.materialized))
         b = this.newBranch(this.turn(target.turnId));
       const repair: SwitchJob = { from: active, to: { ...target, pathId: b.id, ref: b.ref }, branch: b };
+      this.ws.checkRestorePaths(current, snap);
       this.set('switch', repair);
       this.ws.checkout(b.ref, snap, !b.materialized);
       this.ws.restore(snap, undefined, current);
