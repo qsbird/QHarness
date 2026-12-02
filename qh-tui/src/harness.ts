@@ -1,0 +1,802 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import type { Server } from 'node:net';
+import { assertOutsideProject, Workspace, type Snapshot } from './workspace.js';
+import { PiDriver, type PiOptions } from './pi.js';
+import { extractCandidates, type Candidate } from './merge.js';
+import { Store, acquireProjectLock, type Position, type Branch, type Turn } from './store.js';
+export type { Turn, Position, Branch } from './store.js';
+export interface Draft {
+  id: string;
+  source: string;
+  target: string;
+  base: string;
+  sourcePathId: string;
+  targetPathId: string;
+  targetTipAtReview: string;
+  candidates: Candidate[];
+  delivered?: string;
+}
+type Options = {
+  dataDir?: string;
+  watch?: boolean;
+  pi?: PiOptions;
+  fault?: (stage: 'after-ref' | 'during-restore' | 'after-navigate' | 'after-delivery') => void;
+};
+interface SwitchJob {
+  from: Position;
+  to: Position;
+  branch: Branch;
+}
+interface Hold {
+  reason: string;
+  snapshot: string;
+  ref: string | null;
+}
+interface RunJob {
+  id: string;
+  position: Position;
+  kind: 'chat' | 'sync' | 'merge';
+  text: string;
+  marker: string;
+  fixed: string;
+  draft?: string;
+  selections: Candidate[];
+}
+const key = () => randomUUID();
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const canonical = (name: string) => (process.platform === 'win32' ? name.toLowerCase() : name);
+const dbPos = (p: Branch, t: Turn): Position => ({
+  pathId: p.id,
+  ref: p.ref,
+  turnId: t.id,
+  snapshot: t.after,
+  anchor: t.anchor,
+});
+
+export class Harness {
+  private queue: Promise<void> = Promise.resolve();
+  private listeners = new Set<() => void>();
+  private watchers: fs.FSWatcher[] = [];
+  private timer?: ReturnType<typeof setTimeout>;
+  private running = false;
+  private stopping = false;
+  private closing = false;
+  private warning: string | null = null;
+  private progress = '';
+  private releaseProgress?: () => void;
+  private unsupported: string | null = null;
+  private closed = false;
+  private constructor(
+    private db: Store,
+    private ws: Workspace,
+    private pi: PiDriver,
+    private lock: Server,
+    private opts: Options
+  ) {}
+
+  static async open(project: string, opts: Options = {}): Promise<Harness> {
+    const root = fs.realpathSync.native(
+      execFileSync('git', ['-C', project, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim()
+    );
+    const hash = createHash('sha256').update(canonical(root)).digest('hex');
+    const base = path.resolve(
+      opts.dataDir ??
+        process.env.QHARNESS_DATA_DIR ??
+        path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), '.local', 'share'), 'QHarness-TUI')
+    );
+    const dir = assertOutsideProject(root, path.join(base, hash));
+    const lock = await acquireProjectLock(hash);
+    let db: Store | undefined;
+    let pi: PiDriver | undefined;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      db = new Store(path.join(dir, 'tree.sqlite'));
+      const ws = new Workspace(root, path.join(dir, 'snapshots'));
+      pi = await PiDriver.open(root, path.join(dir, 'pi'), db.get<string>('meta', 'piFile'), opts.pi);
+      const app = new Harness(db, ws, pi, lock, opts);
+      pi.setToolGuard(() => {
+        const expected = app.active().ref;
+        if (ws.branch() !== expected || app.stopping)
+          throw Error('工具已停止：Git 分支与本轮发送目标不一致或本轮已被中止');
+      });
+      app.releaseProgress = pi.onProgress((text) => {
+        if (app.running && app.value<RunJob>('run')?.kind !== 'sync') {
+          app.progress = text;
+          app.changed();
+        }
+      });
+      await app.startup();
+      if (opts.watch !== false) app.watch(root);
+      return app;
+    } catch (e) {
+      pi?.dispose();
+      db?.close();
+      await new Promise<void>((r) => lock.close(() => r()));
+      throw e;
+    }
+  }
+
+  private value<T>(name: string) {
+    return this.db.get<T>('meta', name);
+  }
+  private set(name: string, value: unknown) {
+    this.db.put('meta', name, value);
+  }
+  private clear(name: string) {
+    this.db.del('meta', name);
+  }
+  private branch(id: string): Branch {
+    const p = this.db.get<Branch>('paths', id);
+    if (!p) throw Error('路径不存在');
+    return p;
+  }
+  private turn(id: string): Turn {
+    const t = this.db.get<Turn>('turns', id);
+    if (!t) throw Error('轮次不存在');
+    return t;
+  }
+  private draft(id: string): Draft {
+    const d = this.db.get<Draft>('drafts', id);
+    if (!d) throw Error('审阅草稿不存在');
+    return d;
+  }
+  active(): Position {
+    const a = this.value<Position>('active');
+    if (!a) throw Error('尚未激活');
+    return a;
+  }
+  paths() {
+    return this.db.list<Branch>('paths');
+  }
+  turns() {
+    return this.db.list<Turn>('turns');
+  }
+  readyDrafts() {
+    return this.db.list<Draft>('drafts').filter((d) => !d.delivered);
+  }
+  get busy() {
+    return this.running;
+  }
+  liveText() {
+    return this.progress;
+  }
+  watchError() {
+    return this.warning;
+  }
+  issue(): string | null {
+    if (this.unsupported) return this.unsupported;
+    const hold = this.value<Hold>('hold');
+    if (hold) return hold.reason;
+    if (this.value('switch')) return '切换中断，需恢复原端或完成目标切换';
+    if (this.value('run') && !this.running) return '上次对话尚待恢复，请重新打开项目';
+    return null;
+  }
+  recoveryChoices(): ('original' | 'target' | 'attach')[] {
+    if (this.unsupported) return [];
+    if (this.value('switch')) return ['original', 'target', 'attach'];
+    if (this.value('hold')) return ['original', 'attach'];
+    return [];
+  }
+  onChange(fn: () => void) {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+  private changed() {
+    for (const fn of this.listeners) fn();
+  }
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.closing) return Promise.reject(Error('工作台正在关闭'));
+    const p = this.queue.then(() => {
+      if (this.closing) throw Error('工作台正在关闭');
+      return fn();
+    });
+    this.queue = p.then(
+      () => {},
+      () => {}
+    );
+    return p.finally(() => this.changed());
+  }
+  private guard() {
+    this.unsupported = this.ws.blockers().join('，') || null;
+    const reason = this.issue();
+    if (reason) throw Error(reason);
+  }
+
+  private async startup() {
+    this.unsupported = this.ws.blockers().join('，') || null;
+    if (!this.value('active')) {
+      if (this.unsupported) throw Error(this.unsupported);
+      const ref = this.ws.branch();
+      if (!ref) throw Error('首次打开请检出本地 Git 分支');
+      const snap = this.ws.capture();
+      const id = key(),
+        pathId = key();
+      const root: Turn = {
+        id,
+        parent: null,
+        pathId,
+        kind: 'root',
+        text: '项目起点',
+        answer: '',
+        before: snap.id,
+        after: snap.id,
+        preAnchor: null,
+        anchor: null,
+      };
+      const p: Branch = { id: pathId, ref, tip: id, materialized: true };
+      this.db.atomic(() => {
+        this.set('project', { root: this.ws.root, schema: 1 });
+        this.set('piFile', this.pi.file);
+        this.db.put('paths', pathId, p);
+        this.db.put('turns', id, root);
+        this.set('active', dbPos(p, root));
+      });
+    }
+    if (this.unsupported) return;
+    const switched = this.value<SwitchJob>('switch');
+    if (switched) {
+      const snap = this.ws.capture();
+      if (this.matches(switched.to, snap)) {
+        await this.finishSwitch(switched);
+        return;
+      }
+      if (this.matches(switched.from, snap))
+        this.db.atomic(() => {
+          this.clear('switch');
+          this.clear('hold');
+        });
+      else {
+        this.hold('恢复中断，当前文件已保全，请选择原端、目标端或归属当前位置', snap);
+        return;
+      }
+    }
+    const pending = this.value<RunJob>('run');
+    if (pending) {
+      if (this.ws.branch() === pending.position.ref) {
+        await this.pi.recoverRun(pending.marker, pending.position.anchor);
+        this.finishRun(pending, this.ws.capture(), '上次进程在本轮完成前退出');
+      } else {
+        this.hold('中断的运行期间 Git 分支发生变化，请选择当前现场的归属', this.ws.capture());
+        return;
+      }
+    }
+    if (this.value('hold')) return;
+    await this.reconcile(true);
+    if (!this.issue()) await this.pi.navigate(this.active().anchor);
+  }
+  private matches(pos: Position, s: Snapshot) {
+    return this.ws.branch() === pos.ref && pos.snapshot === s.id;
+  }
+  private hold(reason: string, snapshot: Snapshot) {
+    this.set('hold', { reason, snapshot: snapshot.id, ref: this.ws.branch() } satisfies Hold);
+  }
+  private async reconcile(opening: boolean) {
+    this.guard();
+    const active = this.active(),
+      s = this.ws.capture(),
+      ref = this.ws.branch();
+    if (this.matches(active, s)) return;
+    if (ref !== active.ref) {
+      const other = this.paths().find((p) => p.materialized && p.ref === ref);
+      if (other) {
+        const target = dbPos(other, this.turn(other.tip));
+        if (this.matches(target, s)) {
+          const job: SwitchJob = { from: active, to: target, branch: other };
+          this.set('switch', job);
+          await this.finishSwitch(job);
+          return;
+        }
+      }
+    }
+    if (ref !== active.ref || opening) {
+      this.hold('外部 Git 或离线文件与激活快照不一致。现场已保全，请选择归属或恢复原端', s);
+      return;
+    }
+    const before = this.ws.load(active.snapshot);
+    const changes = this.ws.changes(before, s);
+    const note = ['工作区变更', ...changes];
+    if (before.head !== s.head) note.push('Git HEAD ' + before.head + ' → ' + s.head);
+    if (before.indexTree !== s.indexTree) note.push('Git 暂存树 ' + before.indexTree + ' → ' + s.indexTree);
+    await this.run('sync', note.join('\n'), s);
+  }
+
+  private watch(root: string) {
+    const checkWriter = () => {
+      if (!this.running || this.stopping || this.closing) return;
+      try {
+        if (this.ws.branch() === this.active().ref) return;
+      } catch (e) {
+        this.warning = errorText(e);
+      }
+      this.stopping = true;
+      void this.pi.abort().catch((e) => {
+        this.warning = errorText(e);
+        this.changed();
+      });
+    };
+    let pendingCheck = false;
+    let changedWhilePending = false;
+    const schedule = () => {
+      if (this.closing || this.closed) return;
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => {
+        if (this.closing) return;
+        if (pendingCheck) {
+          changedWhilePending = true;
+          return;
+        }
+        pendingCheck = true;
+        void this.syncWorkspace()
+          .then(
+            () => {
+              this.warning = null;
+            },
+            (e) => {
+              this.warning = errorText(e);
+              this.changed();
+            }
+          )
+          .finally(() => {
+            pendingCheck = false;
+            if (changedWhilePending) {
+              changedWhilePending = false;
+              schedule();
+            }
+          });
+      }, 1000);
+      this.timer.unref();
+    };
+    try {
+      const listener = fs.watch(root, { recursive: true }, (_event, filename) => {
+        const name = (filename ?? '').toString().replaceAll('\\', '/');
+        if (name.startsWith('.git/') && !/^\.git\/(HEAD$|index$|refs\/heads\/)/.test(name)) return;
+        if (!name || name === '.git/HEAD') checkWriter();
+        schedule();
+      });
+      listener.on('error', (e) => {
+        this.warning = '文件监测：' + e.message;
+        this.changed();
+      });
+      this.watchers.push(listener);
+      if (fs.statSync(path.join(root, '.git')).isFile()) {
+        const gitDir = execFileSync('git', ['-C', root, 'rev-parse', '--absolute-git-dir'], {
+          encoding: 'utf8',
+        }).trim();
+        this.watchers.push(
+          fs
+            .watch(gitDir, (_event, file) => {
+              if (file === 'HEAD') checkWriter();
+              if (file === 'HEAD' || file === 'index') schedule();
+            })
+            .on('error', schedule)
+        );
+      }
+    } catch (e) {
+      this.warning = '文件监测未启动，发送与切换时仍会核对磁盘：' + errorText(e);
+    }
+  }
+  async syncWorkspace() {
+    return this.serial(async () => {
+      await this.reconcile(false);
+    });
+  }
+  preview(id: string) {
+    const turn = this.turn(id);
+    return {
+      turn,
+      transcript: this.pi.transcript(turn.preAnchor, turn.anchor),
+      sources: [...new Set(this.adoptions(id).flatMap((c) => c.sources))],
+    };
+  }
+  private lineage(id: string) {
+    const nodes: Turn[] = [];
+    let node: Turn | undefined = this.turn(id);
+    while (node) {
+      nodes.push(node);
+      node = node.parent ? this.turn(node.parent) : undefined;
+    }
+    return nodes.reverse();
+  }
+  private pathAt(turn: Turn, pathId?: string) {
+    const branch = this.branch(pathId ?? turn.pathId);
+    if (pathId && !this.lineage(branch.tip).some((node) => node.id === turn.id))
+      throw Error('选定的轮次不在该会话路径上');
+    return branch;
+  }
+
+  async send(text: string) {
+    if (!text.trim()) throw Error('请输入提示词');
+    const intended = this.active().pathId;
+    return this.serial(async () => {
+      await this.reconcile(false);
+      this.guard();
+      if (this.active().pathId !== intended) throw Error('发送路径已经变化，请检查输入框目标');
+      return this.run('chat', text, this.ws.load(this.active().snapshot));
+    });
+  }
+  async stop() {
+    if (this.running) {
+      this.stopping = true;
+      await this.pi.abort();
+    }
+    await this.queue;
+  }
+  private async run(
+    kind: RunJob['kind'],
+    text: string,
+    fixed: Snapshot,
+    draft?: string,
+    selections: Candidate[] = []
+  ) {
+    const a = this.active();
+    const job: RunJob = {
+      id: key(),
+      position: a,
+      kind,
+      text,
+      fixed: fixed.id,
+      marker: '',
+      draft,
+      selections,
+    };
+    this.running = true;
+    this.stopping = false;
+    try {
+      await this.pi.navigate(a.anchor);
+      if (!this.matches({ ...a, snapshot: fixed.id }, this.ws.capture()))
+        throw Error('输入目标的工作区又有变化，请等待同步后再次发送');
+      this.set('run', job);
+      job.marker = this.pi.mark('operation', { id: job.id, kind });
+      this.set('run', job);
+      this.changed();
+      let failure = '';
+      try {
+        if (this.stopping) throw Error('已停止');
+        if (kind === 'sync')
+          await this.pi.sync(text, (name, offset, limit) => this.ws.read(fixed, name, offset, limit));
+        else await this.pi.prompt(text);
+      } catch (e) {
+        failure = errorText(e);
+      }
+      if (this.stopping && !failure) failure = '用户已停止';
+      this.opts.fault?.('after-delivery');
+      const now = this.ws.capture();
+      if (this.ws.branch() !== a.ref) {
+        this.hold('运行期间 Git 分支发生变化，当前现场已保全', now);
+        throw Error(this.issue()!);
+      }
+      const t = this.finishRun(job, kind === 'sync' ? fixed : now, failure);
+      if (failure) throw Error(failure);
+      return t;
+    } finally {
+      this.running = false;
+      this.stopping = false;
+      this.progress = '';
+      this.changed();
+    }
+  }
+  private finishRun(job: RunJob, s: Snapshot, failure: string) {
+    const a = job.position;
+    const received = job.marker && job.kind === 'merge' && this.pi.receipt(job.marker, job.text);
+    const anchor = this.pi.mark('turn-end', { turnId: job.id, status: failure ? 'aborted' : 'complete' });
+    const t: Turn = {
+      id: job.id,
+      parent: a.turnId,
+      pathId: a.pathId,
+      kind: failure ? 'aborted' : job.kind,
+      text: job.text,
+      answer: failure || this.pi.answer(),
+      before: a.snapshot,
+      after: s.id,
+      preAnchor: a.anchor,
+      anchor,
+    };
+    const p = this.branch(a.pathId);
+    p.tip = t.id;
+    this.db.atomic(() => {
+      this.db.put('turns', t.id, t);
+      this.db.put('paths', p.id, p);
+      this.set('active', dbPos(p, t));
+      if (job.draft && received) {
+        const d = this.draft(job.draft);
+        d.delivered = t.id;
+        this.db.put('drafts', d.id, d);
+        this.db.put('adoptions', t.id, job.selections);
+      }
+      this.clear('run');
+    });
+    return t;
+  }
+  private adoptions(turnId: string): Candidate[] {
+    return this.db.get<Candidate[]>('adoptions', turnId) ?? [];
+  }
+  private async finishSwitch(job: SwitchJob) {
+    await this.pi.navigate(job.to.anchor);
+    this.opts.fault?.('after-navigate');
+    if (!this.matches(job.to, this.ws.capture())) throw Error('恢复期间工作区再次变化，已保全两端快照');
+    this.db.atomic(() => {
+      this.db.put('paths', job.branch.id, { ...job.branch, materialized: true });
+      this.set('active', job.to);
+      this.clear('switch');
+      this.clear('hold');
+    });
+  }
+  private async changeTo(node: Turn, branch: Branch, source: Snapshot) {
+    const to = dbPos(branch, node),
+      from = this.active();
+    if (from.turnId === to.turnId && from.pathId === to.pathId && this.matches(to, source)) return;
+    const job: SwitchJob = { from, to, branch };
+    const target = this.ws.load(to.snapshot);
+    this.set('switch', job);
+    this.ws.checkout(branch.ref, target, !branch.materialized);
+    this.opts.fault?.('after-ref');
+    this.ws.restore(target, () => this.opts.fault?.('during-restore'), source);
+    if (!this.matches(to, this.ws.capture())) throw Error('代码与 Git 状态校验失败，请恢复切换操作');
+    await this.finishSwitch(job);
+  }
+  private newBranch(node: Turn): Branch {
+    const id = key();
+    return { id, ref: 'qharness/' + id, tip: node.id, materialized: false };
+  }
+  private async select(id: string, boundary: 'before' | 'after', forceFork: boolean, pathId?: string) {
+    const selected = this.turn(id);
+    const rewriting = boundary === 'before' && selected.parent !== null;
+    const target = rewriting ? this.turn(selected.parent!) : selected;
+    const branch = this.pathAt(selected, pathId);
+    const branchToUse =
+      !forceFork && !rewriting && branch.tip === target.id ? branch : this.newBranch(target);
+    const current = this.ws.capture();
+    if (!this.matches(this.active(), current)) throw Error('激活之前工作区又有变化，请重新选择');
+    await this.changeTo(target, branchToUse, current);
+    return { prefill: rewriting ? selected.text : '' };
+  }
+  async activate(
+    id: string,
+    boundary: 'before' | 'after',
+    options: { stop?: boolean; forceFork?: boolean; pathId?: string } = {}
+  ) {
+    if (this.running) {
+      if (!options.stop) throw Error('任务正在运行。请选择停止并切换');
+      await this.stop();
+    }
+    return this.serial(async () => {
+      await this.reconcile(false);
+      this.guard();
+      return this.select(id, boundary, !!options.forceFork, options.pathId);
+    });
+  }
+
+  /** Give a mixed/foreign working tree a permanent, selectable recovery point before replacing it. */
+  private preserve(snapshot: Snapshot, parent: Turn) {
+    if (snapshot.id === parent.after) return;
+    const id =
+      'saved-' +
+      createHash('sha256')
+        .update(parent.id + snapshot.id)
+        .digest('hex')
+        .slice(0, 24);
+    if (this.db.get('turns', id)) return;
+    const b = this.newBranch(parent);
+    b.tip = id;
+    const turn: Turn = {
+      id,
+      parent: parent.id,
+      pathId: b.id,
+      kind: 'aborted',
+      text: '恢复前保全的工作区',
+      answer: '可从此处恢复被保全的文件。',
+      before: parent.after,
+      after: snapshot.id,
+      preAnchor: parent.anchor,
+      anchor: parent.anchor,
+    };
+    this.db.atomic(() => {
+      this.db.put('paths', b.id, b);
+      this.db.put('turns', id, turn);
+    });
+  }
+  async recover(choice: 'original' | 'target' | 'attach', parentId?: string) {
+    return this.serial(async () => {
+      const blocked = this.ws.blockers();
+      this.unsupported = blocked.join('，') || null;
+      if (this.unsupported) throw Error(this.unsupported);
+      let active = this.active();
+      const job = this.value<SwitchJob>('switch'),
+        hold = this.value<Hold>('hold');
+      if (!job && !hold) return;
+      const current = this.ws.capture();
+      const parent = this.turn(active.turnId);
+      if (hold) this.preserve(this.ws.load(hold.snapshot), parent);
+      this.preserve(current, parent);
+      const run = this.value<RunJob>('run');
+      if (run) {
+        await this.pi.recoverRun(run.marker, run.position.anchor);
+        this.finishRun(run, this.ws.load(run.position.snapshot), '运行中分支被外部切换，文件另行保全');
+        active = this.active();
+      }
+      if (choice === 'attach') {
+        const ref = this.ws.branch();
+        if (!ref) throw Error('归属前请先检出具名 Git 分支');
+        const bound = this.paths().find((p) => p.ref === ref && p.materialized);
+        const selected = this.turn(parentId ?? bound?.tip ?? active.turnId);
+        if (bound && selected.id !== bound.tip)
+          throw Error('该 Git 分支已绑定路径，请选其末端归属，或恢复后从历史轮另开');
+        const b: Branch = bound ?? { id: key(), ref, tip: selected.id, materialized: true };
+        const from = dbPos(b, selected);
+        // Keep a recovery journal until the new externally edited state is represented by a turn.
+        await this.pi.navigate(selected.anchor);
+        const attach: RunJob = {
+          id: key(),
+          position: from,
+          kind: 'sync',
+          text: '接入外部工作区\n' + this.ws.changes(this.ws.load(selected.after), current).join('\n'),
+          fixed: current.id,
+          marker: this.pi.mark('external', { ref }),
+          selections: [],
+        };
+        this.db.atomic(() => {
+          this.db.put('paths', b.id, b);
+          this.set('active', from);
+          this.set('run', attach);
+          this.clear('switch');
+          this.clear('hold');
+        });
+        this.running = true;
+        this.changed();
+        let failure = '';
+        try {
+          await this.pi.sync(attach.text, (name, offset, limit) =>
+            this.ws.read(current, name, offset, limit)
+          );
+        } catch (e) {
+          failure = errorText(e);
+        } finally {
+          this.running = false;
+        }
+        if (this.ws.branch() !== ref) {
+          this.hold('同步期间 Git 分支已切换，请确认归属', this.ws.capture());
+          throw Error(this.issue()!);
+        }
+        this.finishRun(attach, current, failure);
+        if (failure) throw Error(failure);
+        return;
+      }
+      if (choice === 'target' && !job) throw Error('没有待完成的目标切换');
+      const target = choice === 'target' ? job!.to : (job?.from ?? active);
+      let b = choice === 'target' ? job!.branch : this.branch(target.pathId);
+      // A real branch may have advanced externally. Keep its commits and use a fresh ref for the historical state.
+      const snap = this.ws.load(target.snapshot);
+      const actualHead = this.ws.refHead(b.ref);
+      if ((actualHead && actualHead !== snap.head) || (!actualHead && b.materialized))
+        b = this.newBranch(this.turn(target.turnId));
+      const repair: SwitchJob = { from: active, to: { ...target, pathId: b.id, ref: b.ref }, branch: b };
+      this.set('switch', repair);
+      this.ws.checkout(b.ref, snap, !b.materialized);
+      this.ws.restore(snap, undefined, current);
+      if (!this.matches(repair.to, this.ws.capture())) throw Error('恢复校验失败，现场已保全');
+      await this.finishSwitch(repair);
+    });
+  }
+
+  async prepareMerge(
+    sourceTip: string,
+    targetTurn: string,
+    options: { sourcePathId?: string; targetPathId?: string } = {}
+  ): Promise<Draft> {
+    return this.serial(async () => {
+      const source = this.lineage(sourceTip),
+        target = this.lineage(targetTurn);
+      let n = 0;
+      while (n < Math.min(source.length, target.length) && source[n].id === target[n].id) n++;
+      if (!n) throw Error('来源和目标没有公共轮次');
+      if (n === source.length) throw Error('所选来源在公共点之后没有独立轮次');
+      const branch = this.pathAt(this.turn(targetTurn), options.targetPathId);
+      const sourcePath = this.pathAt(this.turn(sourceTip), options.sourcePathId);
+      const adopted = new Map<string, Candidate>();
+      for (const node of target) for (const item of this.adoptions(node.id)) adopted.set(item.id, item);
+      const evidence = source.slice(n).map((t) => ({
+        id: t.id,
+        body: [
+          t.text,
+          this.preview(t.id).transcript,
+          t.answer,
+          this.ws.describeChanges(this.ws.load(t.before), this.ws.load(t.after)),
+        ].join('\n'),
+      }));
+      const candidates = await extractCandidates(this.pi, evidence, [...adopted.values()]);
+      const targetAncestors = new Set(target.map((t) => t.id));
+      const evidenceIds = new Set(evidence.map((t) => t.id));
+      const proposals = new Map(candidates.map((item) => [item.id, item]));
+      // A stateless extraction may omit a finding on a later pass. The user's unselected
+      // findings remain available if both their original evidence and review are on these paths.
+      for (const previous of this.db.list<Draft>('drafts')) {
+        if (
+          !previous.delivered ||
+          !targetAncestors.has(previous.delivered) ||
+          !evidenceIds.has(previous.source)
+        )
+          continue;
+        for (const old of previous.candidates) {
+          if (!old.sources.every((id) => evidenceIds.has(id))) continue;
+          const fresh = proposals.get(old.id);
+          if (fresh) fresh.seenBefore = true;
+          else {
+            const retained: Candidate = {
+              ...old,
+              seenBefore: true,
+              state: adopted.get(old.id)?.text === old.text ? 'adopted' : old.revises ? 'revision' : 'new',
+            };
+            candidates.push(retained);
+            proposals.set(retained.id, retained);
+          }
+        }
+      }
+      const draft: Draft = {
+        id: key(),
+        source: sourceTip,
+        target: targetTurn,
+        base: source[n - 1].id,
+        sourcePathId: sourcePath.id,
+        targetPathId: branch.id,
+        targetTipAtReview: branch.tip,
+        candidates,
+      };
+      this.db.put('drafts', draft.id, draft);
+      return draft;
+    });
+  }
+  async sendReviewedMerge(
+    id: string,
+    reviewedText: string,
+    selected: string[],
+    stale?: 'latest' | 'original',
+    itemTexts: Record<string, string> = {}
+  ) {
+    return this.serial(async () => {
+      const draft = this.draft(id);
+      if (draft.delivered) return this.turn(draft.delivered);
+      if (!reviewedText.trim()) throw Error('请输入审核后的完整提示词');
+      const selections = [...new Set(selected)].map((id) => {
+        const item = draft.candidates.find((c) => c.id === id);
+        if (!item) throw Error('草稿不包含所选结论');
+        return { ...item, text: itemTexts[id] ?? item.text };
+      });
+      if (!selections.length) throw Error('请至少选择一项结论');
+      await this.reconcile(false);
+      this.guard();
+      const target = this.branch(draft.targetPathId);
+      const moved = target.tip !== draft.targetTipAtReview;
+      if (moved && !stale) throw Error('STALE_TARGET 目标已推进，请选择最新轮或从原轮次分叉');
+      const destination = moved && stale === 'latest' ? target.tip : draft.target;
+      await this.select(destination, 'after', false, target.id);
+      this.guard();
+      return this.run('merge', reviewedText, this.ws.load(this.active().snapshot), draft.id, selections);
+    });
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closing = true;
+    clearTimeout(this.timer);
+    for (const w of this.watchers) w.close();
+    try {
+      await this.stop();
+    } finally {
+      this.closed = true;
+      this.releaseProgress?.();
+      this.listeners.clear();
+      try {
+        this.pi.dispose();
+      } finally {
+        this.db.close();
+        await new Promise<void>((r) => this.lock.close(() => r()));
+      }
+    }
+  }
+}

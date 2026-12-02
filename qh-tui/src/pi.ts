@@ -1,0 +1,329 @@
+import { closeSync, existsSync, mkdirSync, openSync, realpathSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { Type } from 'typebox';
+import {
+  createAgentSession,
+  createExtensionRuntime,
+  defineTool,
+  getAgentDir,
+  loadProjectContextFiles,
+  SessionManager,
+  SettingsManager,
+  type AgentSession,
+  type CreateAgentSessionOptions,
+  type ResourceLoader,
+  type SessionEntry,
+} from '@earendil-works/pi-coding-agent';
+
+export type PiOptions = Pick<
+  CreateAgentSessionOptions,
+  'modelRuntime' | 'model' | 'settingsManager' | 'agentDir' | 'tools' | 'resourceLoader'
+> & {
+  summaryModel?: string;
+};
+type SnapshotReader = (path: string, offset?: number, limit?: number) => string;
+
+/** Keep Pi's model, credentials, coding prompt and AGENTS files. Dynamic extensions can
+ * rewrite input or execute live tools during a read-only sync; do not discover/install them. */
+function sessionResources(cwd: string, agentDir: string): ResourceLoader {
+  const runtime = createExtensionRuntime();
+  return {
+    getExtensions: () => ({ extensions: [], errors: [], runtime }),
+    getSkills: () => ({ skills: [], diagnostics: [] }),
+    getPrompts: () => ({ prompts: [], diagnostics: [] }),
+    getThemes: () => ({ themes: [], diagnostics: [] }),
+    getAgentsFiles: () => ({ agentsFiles: loadProjectContextFiles({ cwd, agentDir }) }),
+    getSystemPrompt: () => undefined,
+    getSystemPromptSource: () => undefined,
+    getAppendSystemPrompt: () => [],
+    getAppendSystemPromptSources: () => [],
+    extendResources: () => {},
+    reload: async () => {},
+  };
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((block) => {
+      if (block.type === 'text') return block.text;
+      if (block.type === 'toolCall') return block.name + '(' + JSON.stringify(block.arguments) + ')';
+      if (block.type === 'image') return '[image: ' + block.mimeType + ']';
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+/** Owns one persisted Pi tree. QHarness separately records which leaf to activate. */
+export class PiDriver {
+  readonly file: string;
+  private toolGuard?: () => void;
+  private guardError?: Error;
+  private constructor(
+    private readonly session: AgentSession,
+    private readonly manager: SessionManager,
+    private readonly rootAnchor: string,
+    private readonly normalTools: string[],
+    private readonly reader: { current?: SnapshotReader },
+    private readonly summaryModel?: string
+  ) {
+    this.file = manager.getSessionFile()!;
+    const sdkGuard = session.agent.beforeToolCall;
+    session.agent.beforeToolCall = async (context, signal) => {
+      const prior = await sdkGuard?.(context, signal);
+      if (prior?.block || context.toolCall.name === 'snapshot_read') return prior;
+      try {
+        this.toolGuard?.();
+        return prior;
+      } catch (err) {
+        this.guardError = err instanceof Error ? err : new Error(String(err));
+        return { block: true, terminate: true, reason: this.guardError.message };
+      }
+    };
+  }
+
+  static async open(
+    cwd: string,
+    dir: string,
+    sessionFile?: string,
+    options: PiOptions = {}
+  ): Promise<PiDriver> {
+    mkdirSync(dir, { recursive: true });
+    // Opening an empty explicit file makes Pi write its header immediately, even for a tree
+    // containing only the logical root. A session without a first prompt is resumable.
+    const file = sessionFile ?? join(dir, randomUUID() + '.jsonl');
+    if (!sessionFile) closeSync(openSync(file, 'wx'));
+    if (sessionFile && !existsSync(file)) throw new Error('已绑定的 Pi 会话文件不存在：' + file);
+    const manager = SessionManager.open(file, dir, cwd);
+    if (realpathSync.native(manager.getHeader()!.cwd) !== realpathSync.native(cwd))
+      throw new Error('Pi 会话文件与项目目录不匹配');
+    let root = manager.getEntries().find((e) => e.type === 'custom' && e.customType === 'qh.root');
+    if (!root) {
+      if (manager.getEntries().length) throw new Error('Pi 会话缺少 QHarness 根锚点');
+      const id = manager.appendCustomEntry('qh.root', {});
+      root = manager.getEntry(id)!;
+    }
+    const agentDir = options.agentDir ?? getAgentDir();
+    const settings = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
+    const loader = options.resourceLoader ?? sessionResources(cwd, agentDir);
+    const reader: { current?: SnapshotReader } = {};
+    const snapshotTool = defineTool({
+      name: 'snapshot_read',
+      label: '读取固定快照',
+      description: '从本轮固定代码快照读取项目相对路径。大文件可按字节分页，按返回的下一偏移继续读取。',
+      parameters: Type.Object({
+        path: Type.String(),
+        offset: Type.Optional(Type.Integer({ minimum: 0 })),
+        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 49152 })),
+      }),
+      async execute(_id, params) {
+        if (!reader.current) throw new Error('当前轮次没有可读的固定快照');
+        return {
+          content: [{ type: 'text', text: reader.current(params.path, params.offset, params.limit) }],
+          details: {},
+        };
+      },
+    });
+    const normalTools = options.tools ?? ['read', 'edit', 'write', 'bash'];
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir,
+      sessionManager: manager,
+      settingsManager: settings,
+      resourceLoader: loader,
+      model: options.model,
+      modelRuntime: options.modelRuntime,
+      tools: [...normalTools, 'snapshot_read'],
+      customTools: [snapshotTool],
+    });
+    session.setActiveToolsByName(normalTools);
+    return new PiDriver(
+      session,
+      manager,
+      root.id,
+      session.getActiveToolNames(),
+      reader,
+      options.summaryModel ?? process.env.QHARNESS_SUMMARY_MODEL
+    );
+  }
+
+  leaf(): string | null {
+    const id = this.manager.getLeafId();
+    return id === this.rootAnchor ? null : id;
+  }
+
+  mark(kind: string, data: unknown): string {
+    return this.manager.appendCustomEntry('qh.' + kind, data);
+  }
+
+  async navigate(anchor: string | null): Promise<void> {
+    const target = anchor ?? this.rootAnchor;
+    const result = await this.session.navigateTree(target, { summarize: false });
+    if (result.cancelled || result.aborted || this.manager.getLeafId() !== target)
+      throw new Error('Pi 未能恢复到指定轮次');
+    this.session.setActiveToolsByName(this.normalTools);
+  }
+
+  /** Follow only the interrupted operation's entries, regardless of Pi's last persisted leaf. */
+  async recoverRun(marker: string, originalAnchor: string | null): Promise<void> {
+    if (!marker) return this.navigate(originalAnchor);
+    const entry = this.manager.getEntry(marker);
+    if (!entry || !this.manager.getBranch(marker).some((e) => e.id === (originalAnchor ?? this.rootAnchor)))
+      throw new Error('运行标记与原会话位置不匹配');
+    let tip: SessionEntry = entry;
+    for (;;) {
+      const children = this.manager
+        .getChildren(tip.id)
+        .filter(
+          (e) => !(e.type === 'custom' && (e.customType === 'qh.operation' || e.customType === 'qh.external'))
+        );
+      if (children.length === 0) break;
+      if (children.length > 1) throw new Error('中断运行的 Pi 条目出现多个后继，无法确定恢复位置');
+      tip = children[0]!;
+    }
+    if (tip.type !== 'custom_message' && !(tip.type === 'message' && tip.message.role === 'user'))
+      return this.navigate(tip.id);
+
+    // Pi's tree UI treats a user or custom message as "edit this message" and navigates
+    // to its parent. Add an invisible child so navigation keeps already-delivered input.
+    const previous = this.manager.getLeafId();
+    this.manager.branch(tip.id);
+    const anchor = this.mark('run-recovery', { marker });
+    if (previous) this.manager.branch(previous);
+    else this.manager.resetLeaf();
+    await this.navigate(anchor);
+  }
+
+  setToolGuard(guard: () => void): void {
+    this.toolGuard = guard;
+  }
+
+  private checkResponse(): void {
+    const msg = this.session.messages.findLast((m) => m.role === 'assistant');
+    if (!msg || msg.role !== 'assistant') throw new Error('Pi 未返回助手消息');
+    if (msg.stopReason === 'error' || msg.stopReason === 'aborted')
+      throw new Error(msg.errorMessage ?? (msg.stopReason === 'aborted' ? 'Pi 已停止' : '模型调用失败'));
+  }
+
+  async prompt(text: string): Promise<void> {
+    this.guardError = undefined;
+    await this.session.prompt(text, { expandPromptTemplates: false });
+    if (this.guardError) throw this.guardError;
+    this.checkResponse();
+  }
+
+  async sync(text: string, read: SnapshotReader): Promise<void> {
+    this.reader.current = read;
+    try {
+      this.session.setActiveToolsByName(['snapshot_read']);
+      await this.session.sendCustomMessage(
+        {
+          customType: 'qh.workspace-sync',
+          display: false,
+          content:
+            '请同步这批工作区变更。用 snapshot_read 读取相关的固定版本；归纳变更以供后续对话参考。\n' + text,
+        },
+        { triggerTurn: true }
+      );
+      this.checkResponse();
+    } finally {
+      delete this.reader.current;
+      this.session.setActiveToolsByName(this.normalTools);
+    }
+  }
+
+  abort(): Promise<void> {
+    return this.session.abort();
+  }
+  dispose(): void {
+    this.session.dispose();
+  }
+  answer(): string {
+    return this.session.getLastAssistantText() ?? '';
+  }
+
+  onProgress(listener: (text: string) => void): () => void {
+    return this.session.subscribe((event) => {
+      if (this.reader.current) return;
+      if (event.type === 'tool_execution_start') listener('正在执行 ' + event.toolName);
+      if (event.type === 'message_update' && event.message.role === 'assistant') {
+        const text = contentText(event.message.content);
+        if (text) listener(text);
+      }
+    });
+  }
+
+  /** The first user entry below this operation marker is the durable delivery receipt. */
+  receipt(marker: string, text: string): boolean {
+    const pending = [...this.manager.getChildren(marker)];
+    while (pending.length) {
+      const entry = pending.pop()!;
+      if (entry.type === 'custom' && entry.customType.startsWith('qh.')) continue;
+      if (entry.type === 'message' && entry.message.role === 'user') {
+        if (contentText(entry.message.content) === text) return true;
+      } else pending.push(...this.manager.getChildren(entry.id));
+    }
+    return false;
+  }
+
+  transcript(start: string | null, end: string | null): string {
+    if (!end) return '';
+    if (!this.manager.getEntry(end)) throw new Error('找不到 Pi 结束锚点');
+    const entries = this.manager.getBranch(end);
+    const from = start ? entries.findIndex((e) => e.id === start) : -1;
+    if (start && from < 0) throw new Error('Pi 条目不属于所选路径');
+    const lines: string[] = [];
+    for (const e of entries.slice(from + 1)) {
+      if (e.type === 'custom_message') lines.push('[同步] ' + contentText(e.content));
+      if (e.type === 'compaction') lines.push('[上下文摘要] ' + e.summary);
+      if (e.type === 'message') {
+        const m = e.message;
+        if (m.role === 'user' || m.role === 'assistant')
+          lines.push('[' + m.role + '] ' + contentText(m.content));
+        if (m.role === 'toolResult') lines.push('[' + m.toolName + '] ' + contentText(m.content));
+        if (m.role === 'bashExecution') lines.push('[bash] ' + m.command + '\n' + m.output);
+      }
+    }
+    return lines.join('\n');
+  }
+
+  private extractionModel() {
+    if (!this.summaryModel) {
+      if (!this.session.model) throw new Error('请先配置 Pi 模型');
+      return this.session.model;
+    }
+    const slash = this.summaryModel.indexOf('/');
+    const model =
+      slash > 0 &&
+      this.session.modelRuntime.getModel(
+        this.summaryModel.slice(0, slash),
+        this.summaryModel.slice(slash + 1)
+      );
+    if (!model) throw new Error('无效的 QHARNESS_SUMMARY_MODEL，应为已配置的 provider/model');
+    return model;
+  }
+
+  /** Budget in UTF-8 bytes, conservatively reserving response and provider overhead. */
+  extractionBudget(): number {
+    const model = this.extractionModel();
+    return Math.min(64000, Math.floor(model.contextWindow / 2));
+  }
+
+  async completeExtraction(instructions: string, input: string): Promise<string> {
+    const model = this.extractionModel();
+    const response = await this.session.modelRuntime.completeSimple(
+      model,
+      {
+        systemPrompt: instructions,
+        messages: [{ role: 'user', content: input, timestamp: Date.now() }],
+      },
+      { maxTokens: Math.min(model.maxTokens, Math.floor(model.contextWindow / 4)) }
+    );
+    if (response.stopReason !== 'stop')
+      throw new Error(response.errorMessage ?? '提取结果未完整返回：' + response.stopReason);
+    return contentText(response.content);
+  }
+}
