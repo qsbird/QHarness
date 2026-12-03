@@ -194,6 +194,13 @@ export class Harness {
     this.pi.restoreSelection();
   }
 
+  private async restoreOpeningCursor() {
+    const a = this.active();
+    const saved = this.db.get<string>('pi-cursors', a.pathId + '/' + a.turnId);
+    if (!saved && this.pi.extendsTurn(a.anchor)) this.pi.restoreSelection();
+    else await this.restoreCursor(a);
+  }
+
   private checkNativeWork() {
     if (this.pi.session.isBashRunning || this.pi.session.isCompacting)
       throw Error('请先完成或取消 Pi 的终端命令或压缩，再切换轮次');
@@ -264,6 +271,9 @@ export class Harness {
   turns() {
     return this.db.list<Turn>('turns');
   }
+  roundNumber(turnId: string) {
+    return this.db.roundNumber(turnId);
+  }
   readyDrafts() {
     return this.db.list<Draft>('drafts').filter((d) => !d.delivered);
   }
@@ -315,12 +325,11 @@ export class Harness {
   }
 
   private async startup() {
-    this.unsupported = this.ws.blockers().join('，') || null;
     if (!this.value('active')) {
-      if (this.unsupported) throw Error(this.unsupported);
-      const ref = this.ws.branch();
+      const initial = this.ws.inspect();
+      if ('blockers' in initial) throw Error(initial.blockers.join('，'));
+      const { ref, snapshot: snap } = initial;
       if (!ref) throw Error('首次打开请检出本地 Git 分支');
-      const snap = this.ws.capture();
       const id = key(),
         pathId = key();
       const root: Turn = {
@@ -343,9 +352,15 @@ export class Harness {
         this.db.put('turns', id, root);
         this.set('active', dbPos(p, root));
       });
+      await this.restoreOpeningCursor();
+      return;
     }
-    if (this.unsupported) return;
     const switched = this.value<SwitchJob>('switch');
+    const pending = this.value<RunJob>('run');
+    if (switched || pending || this.value('hold')) {
+      this.unsupported = this.ws.blockers().join('，') || null;
+      if (this.unsupported) return;
+    }
     if (switched) {
       const snap = this.ws.capture();
       if (this.matches(switched.to, snap)) {
@@ -362,7 +377,6 @@ export class Harness {
         return;
       }
     }
-    const pending = this.value<RunJob>('run');
     if (pending) {
       if (this.ws.branch() === pending.position.ref) {
         await this.pi.recoverRun(pending.marker, pending.position.anchor);
@@ -374,25 +388,27 @@ export class Harness {
     }
     if (this.value('hold')) return;
     await this.reconcile(true);
-    if (!this.issue()) {
-      const a = this.active();
-      const saved = this.db.get<string>('pi-cursors', a.pathId + '/' + a.turnId);
-      await this.restoreCursor(a, !saved);
-      this.pi.restoreSelection();
-    }
+    if (!this.issue()) await this.restoreOpeningCursor();
   }
   private matches(pos: Position, s: Snapshot) {
-    return this.ws.branch() === pos.ref && this.ws.load(pos.snapshot).id === s.id;
+    const { head, ref } = this.ws.headAndBranch();
+    return ref === pos.ref && head === s.head && this.ws.load(pos.snapshot).id === s.id;
   }
   private hold(reason: string, snapshot: Snapshot) {
     this.set('hold', { reason, snapshot: snapshot.id, ref: this.ws.branch() } satisfies Hold);
   }
   private async reconcile(opening: boolean) {
-    this.guard();
-    const active = this.active(),
-      s = this.ws.capture(),
-      ref = this.ws.branch();
-    if (this.matches(active, s)) return;
+    if (this.value('hold') || this.value('switch') || this.value('run')) this.guard();
+    const active = this.active();
+    const state = this.ws.inspect();
+    if ('blockers' in state) {
+      this.unsupported = state.blockers.join('，');
+      if (opening) return;
+      throw Error(this.unsupported);
+    }
+    this.unsupported = null;
+    const { snapshot: s, ref } = state;
+    if (ref === active.ref && this.ws.load(active.snapshot).id === s.id) return s;
     if (ref !== active.ref) {
       const other = this.paths().find((p) => p.materialized && p.ref === ref);
       if (other) {
@@ -660,22 +676,22 @@ export class Harness {
     this.set('switch', job);
     this.ws.checkout(branch.ref, target, !branch.materialized);
     this.opts.fault?.('after-ref');
-    this.ws.restore(target, this.opts.fault ? () => this.opts.fault!('during-restore') : undefined, source);
-    if (!this.matches(to, this.ws.capture())) throw Error('代码与 Git 状态校验失败，请恢复切换操作');
+    const restored = this.ws.restore(target, this.opts.fault ? () => this.opts.fault!('during-restore') : undefined, source);
+    if (!this.matches(to, restored)) throw Error('代码与 Git 状态校验失败，请恢复切换操作');
     await this.finishSwitch(job);
   }
   private newBranch(node: Turn): Branch {
     const id = key();
     return { id, ref: 'qharness/' + id, tip: node.id, materialized: false };
   }
-  private async select(id: string, boundary: 'before' | 'after', forceFork: boolean, pathId?: string) {
+  private async select(id: string, boundary: 'before' | 'after', forceFork: boolean, pathId?: string, verified?: Snapshot) {
     const selected = this.turn(id);
     const rewriting = boundary === 'before' && selected.parent !== null;
     const target = rewriting ? this.turn(selected.parent!) : selected;
     const branch = this.pathAt(selected, pathId);
     const branchToUse =
       !forceFork && !rewriting && branch.tip === target.id ? branch : this.newBranch(target);
-    const current = this.ws.capture();
+    const current = verified ?? this.ws.capture();
     if (!this.matches(this.active(), current)) throw Error('激活之前工作区又有变化，请重新选择');
     await this.changeTo(target, branchToUse, current);
     return { prefill: rewriting ? selected.text : '' };
@@ -691,9 +707,9 @@ export class Harness {
       await this.stop();
     }
     return this.serial(async () => {
-      await this.reconcile(false);
-      this.guard();
-      return this.select(id, boundary, !!options.forceFork, options.pathId);
+      const verified = await this.reconcile(false);
+      if (!verified) this.guard();
+      return this.select(id, boundary, !!options.forceFork, options.pathId, verified);
     });
   }
 
@@ -805,8 +821,8 @@ export class Harness {
       this.ws.checkRestorePaths(current, snap);
       this.set('switch', repair);
       this.ws.checkout(b.ref, snap, !b.materialized);
-      this.ws.restore(snap, undefined, current);
-      if (!this.matches(repair.to, this.ws.capture())) throw Error('恢复校验失败，现场已保全');
+      const restored = this.ws.restore(snap, undefined, current);
+      if (!this.matches(repair.to, restored)) throw Error('恢复校验失败，现场已保全');
       await this.finishSwitch(repair);
     });
   }
@@ -896,13 +912,13 @@ export class Harness {
         return { ...item, text: itemTexts[id] ?? item.text };
       });
       if (!selections.length) throw Error('请至少选择一项结论');
-      await this.reconcile(false);
-      this.guard();
+      const verified = await this.reconcile(false);
+      if (!verified) this.guard();
       const target = this.branch(draft.targetPathId);
       const moved = target.tip !== draft.targetTipAtReview;
       if (moved && !stale) throw Error('STALE_TARGET 目标已推进，请选择最新轮或从原轮次分叉');
       const destination = moved && stale === 'latest' ? target.tip : draft.target;
-      await this.select(destination, 'after', false, target.id);
+      await this.select(destination, 'after', false, target.id, verified);
       this.guard();
       return this.run('merge', reviewedText, this.ws.load(this.active().snapshot), draft.id, selections);
     });

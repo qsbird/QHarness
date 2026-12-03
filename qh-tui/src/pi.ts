@@ -11,12 +11,15 @@ import {
   loadProjectContextFiles,
   SessionManager,
   SettingsManager,
-  type AgentSession,
-  type AgentSessionServices,
-  type ExtensionFactory,
-  type CreateAgentSessionOptions,
-  type ResourceLoader,
-  type SessionEntry,
+} from './pi-sdk.js';
+import type {
+  AgentSession,
+  AgentSessionServices,
+  ExtensionFactory,
+  CreateAgentSessionOptions,
+  ResourceLoader,
+  SessionEntry,
+  SessionManager as PiSessionManager,
 } from '@earendil-works/pi-coding-agent';
 
 export type PiOptions = Pick<
@@ -72,7 +75,7 @@ export class PiDriver {
   private constructor(
     readonly session: AgentSession,
     readonly services: AgentSessionServices,
-    private readonly manager: SessionManager,
+    private readonly manager: PiSessionManager,
     private readonly rootAnchor: string,
     private readonly normalTools: string[],
     private readonly reader: { current?: SnapshotReader },
@@ -200,32 +203,38 @@ export class PiDriver {
   /** navigateTree installs messages and tools; Pi otherwise keeps the previous leaf's live model.
    * Hydrate recorded settings without appending another user selection to the restored branch. */
   restoreSelection(): void {
-    const ctx = this.manager.buildSessionContext();
-    const choice = this.manager.getBranch().findLast((e) => e.type === 'model_change');
+    const branch = this.manager.getBranch();
+    const choice = branch.findLast((e) => e.type === 'model_change');
     const selected = choice && this.session.modelRuntime.getModel(choice.provider, choice.modelId);
+    // Pi's context projection includes every retained message and tool result.
+    // Only use that fallback when the recorded model cannot be resolved directly.
+    const fallback = selected ? undefined : this.manager.buildSessionContext().model;
     const model =
-      selected ?? (ctx.model && this.session.modelRuntime.getModel(ctx.model.provider, ctx.model.modelId));
+      selected ?? (fallback && this.session.modelRuntime.getModel(fallback.provider, fallback.modelId));
     if (model) this.session.agent.state.model = model;
     const levels = this.session.getAvailableThinkingLevels();
-    const level = levels.find((item) => item === ctx.thinkingLevel);
+    const thinking = branch.findLast((e) => e.type === 'thinking_level_change')?.thinkingLevel ?? 'off';
+    const level = levels.find((item) => item === thinking);
     if (level) this.session.agent.state.thinkingLevel = level;
   }
 
   /** Allow state-only entries after a turn, including /model, /thinking and /compact. */
   extendsTurn(anchor: string | null, tip: string | null = this.manager.getLeafId()): boolean {
     if (!tip) return false;
-    const entries = this.manager.getBranch(tip);
-    const i = entries.findIndex((e) => e.id === (anchor ?? this.rootAnchor));
-    return (
-      i >= 0 &&
-      entries
-        .slice(i + 1)
-        .every(
-          (e) =>
-            !(e.type === 'custom' && ['qh.operation', 'qh.turn-end', 'qh.external'].includes(e.customType)) &&
-            !(e.type === 'message' && ['user', 'assistant', 'toolResult'].includes(e.message.role))
-        )
-    );
+    const target = anchor ?? this.rootAnchor;
+    let entry = this.manager.getEntry(tip);
+    while (entry) {
+      if (entry.id === target) return true;
+      if (
+        entry.type === 'custom' &&
+        ['qh.operation', 'qh.turn-end', 'qh.external'].includes(entry.customType)
+      )
+        return false;
+      if (entry.type === 'message' && ['user', 'assistant', 'toolResult'].includes(entry.message.role))
+        return false;
+      entry = entry.parentId ? this.manager.getEntry(entry.parentId) : undefined;
+    }
+    return false;
   }
 
   attachInput(dispatch: NativeDispatch): () => void {
@@ -374,12 +383,16 @@ export class PiDriver {
 
   transcript(start: string | null, end: string | null): string {
     if (!end) return '';
-    if (!this.manager.getEntry(end)) throw new Error('找不到 Pi 结束锚点');
-    const entries = this.manager.getBranch(end);
-    const from = start ? entries.findIndex((e) => e.id === start) : -1;
-    if (start && from < 0) throw new Error('Pi 条目不属于所选路径');
+    let entry = this.manager.getEntry(end);
+    if (!entry) throw new Error('找不到 Pi 结束锚点');
+    const entries: SessionEntry[] = [];
+    while (entry && entry.id !== start) {
+      entries.push(entry);
+      entry = entry.parentId ? this.manager.getEntry(entry.parentId) : undefined;
+    }
+    if (start && !entry) throw new Error('Pi 条目不属于所选路径');
     const lines: string[] = [];
-    for (const e of entries.slice(from + 1)) {
+    for (const e of entries.reverse()) {
       if (e.type === 'custom_message') lines.push('[同步] ' + contentText(e.content));
       if (e.type === 'compaction') lines.push('[上下文摘要] ' + e.summary);
       if (e.type === 'message') {

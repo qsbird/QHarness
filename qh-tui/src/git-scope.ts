@@ -22,16 +22,22 @@ interface Change {
 export class GitWorktree {
   private readonly realIndex: string;
   private readonly links = new Map<string, { mark: string; isSymlink: boolean }>();
+  private basis?: { id: string; listing: string; tracked: Set<string> };
   constructor(private root: string, private env: NodeJS.ProcessEnv, private scratch: string) {
     fs.mkdirSync(scratch, { recursive: true });
     this.realIndex = this.git(["rev-parse", "--path-format=absolute", "--git-path", "index"]).trimEnd();
   }
 
   private git(args: string[], index?: string, input?: string) {
+    return this.gitBytes(args, index, input).toString("utf8");
+  }
+
+  private gitBytes(args: string[], index?: string, input?: string) {
     return execFileSync("git", ["-c", "core.hooksPath=" + path.join(this.scratch, "no-hooks"),
-      "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", ...args], {
+      "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.ignoreStat=false",
+      "-c", "core.splitIndex=false", ...args], {
       cwd: this.root, env: { ...this.env, ...(index ? { GIT_INDEX_FILE: index } : {}) },
-      encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, maxBuffer: 256 * 1024 * 1024,
+      input, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, maxBuffer: 256 * 1024 * 1024,
     });
   }
 
@@ -49,12 +55,12 @@ export class GitWorktree {
     }
   }
 
-  private ignored(names: string[], index: string): Set<string> {
+  private ignored(names: string[]): Set<string> {
     if (!names.length) return new Set();
     let result: string;
     try {
       // Prefix ./ so a filename starting with ':' is a filename, not Git pathspec magic.
-      result = this.git(["check-ignore", "--no-index", "--stdin", "-z"], index,
+      result = this.git(["check-ignore", "--no-index", "--stdin", "-z"], undefined,
         names.map(n => "./" + n + "\0").join(""));
     } catch (e) {
       if ((e as { status?: number }).status === 1) return new Set();
@@ -79,20 +85,30 @@ export class GitWorktree {
     return previous.isSymlink;
   }
 
-  private guardDirectories(index: string) {
-    // Git for Windows may treat a junction as a normal directory. Inspect directory
-    // entries before handing the worktree to Git, pruning excluded directories first.
-    if (process.platform !== "win32") return;
+  private indexBasis(id: string) {
+    if (this.basis?.id === id) return this.basis;
+    // Standard ls-tree -z returns raw paths (a custom %(path) format quotes them).
+    // Latin-1 maps bytes one-to-one for comparison, including non-UTF-8 Git paths.
+    const entries = this.gitBytes(["ls-tree", "-r", "-z", tree(id)]);
+    const listing = entries.toString("latin1").replace(/(^|\0)([0-7]{6}) (?:blob|commit) ([a-f0-9]+)\t/g, "$1H $2 $3 0\t");
+    if (/(?:^|\0)H 160000 /.test(listing)) throw Error("工作目录含有嵌套 Git 仓库或子模块");
     const tracked = new Set<string>();
-    let linksEnabled: boolean | undefined;
-    for (const item of nulList(this.git(["ls-files", "--cached", "-z"], index))) {
-      let name = item.toLowerCase();
+    for (const item of process.platform === "win32" ? nulList(entries.toString("utf8")) : []) {
+      let name = item.slice(item.indexOf("\t") + 1).toLowerCase();
       while (name && !tracked.has(name)) {
         tracked.add(name);
         const slash = name.lastIndexOf("/");
         name = slash < 0 ? "" : name.slice(0, slash);
       }
     }
+    return this.basis = { id, listing, tracked };
+  }
+
+  private guardDirectories(tracked: Set<string>) {
+    // Git for Windows may treat a junction as a normal directory. Inspect directory
+    // entries before handing the worktree to Git, pruning excluded directories first.
+    if (process.platform !== "win32") return;
+    let linksEnabled: boolean | undefined;
     let parents = [""];
     while (parents.length) {
       const dirs: { name: string; link: boolean; tracked: boolean }[] = [];
@@ -106,11 +122,14 @@ export class GitWorktree {
           }
           if (!d.isDirectory() && !d.isSymbolicLink()) continue;
           const name = parent ? parent + "/" + d.name : d.name;
-          const link = d.isSymbolicLink() || !fs.lstatSync(path.join(this.root, name)).isDirectory();
-          dirs.push({ name, link, tracked: tracked.has(name.toLowerCase()) });
+          const isTracked = tracked.has(name.toLowerCase());
+          // Every tracked directory is lstat'ed immediately before descent. Only
+          // untracked entries also need their type checked before ignore matching.
+          const link = d.isSymbolicLink() || (!isTracked && !fs.lstatSync(path.join(this.root, name)).isDirectory());
+          dirs.push({ name, link, tracked: isTracked });
         }
       }
-      const excluded = this.ignored(dirs.filter(d => !d.tracked).map(d => d.link ? d.name : d.name + "/"), index);
+      const excluded = this.ignored(dirs.filter(d => !d.tracked).map(d => d.link ? d.name : d.name + "/"));
       parents = [];
       for (const d of dirs) {
         if (!d.tracked && excluded.has(d.name)) continue;
@@ -124,8 +143,16 @@ export class GitWorktree {
   }
 
   capture(indexTree: string): string {
+    const basis = this.indexBasis(indexTree);
+    this.guardDirectories(basis.tracked);
+    // An unstaged change or an untracked file produces an extra record. Staging
+    // changes since the caller read the index also change the listing itself.
+    const current = this.gitBytes(["ls-files", "--stage", "--cached", "--modified", "--others",
+      "--exclude-standard", "--directory", "--no-empty-directory", "-v", "-z"]).toString("latin1");
+    if (current === basis.listing) return indexTree;
+    const hidden = /(?:^|\0)[hSs] [0-7]{6} [a-f0-9]+ [0-3]\t([^\0]*)/.exec(current);
+    if (hidden) throw Error("特殊暂存标志: " + Buffer.from(hidden[1]!, "latin1").toString("utf8"));
     return this.withIndex(indexTree, index => {
-      this.guardDirectories(index);
       this.git(["add", "-A", "--", "."], index);
       // Recheck the index result for nested repositories appearing during capture.
       if (/(?:^|\0)160000 /.test(this.git(["ls-files", "--stage", "-z"], index)))

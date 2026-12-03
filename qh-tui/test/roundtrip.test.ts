@@ -7,8 +7,9 @@ import path from 'node:path';
 import { fauxProvider, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai';
 import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { Harness } from '../src/harness.js';
+import { Workspace } from '../src/workspace.js';
 
-test('preview A3, branch in the same repository, resume A8 after reopen, then send exact reviewed text', async () => {
+test('preview A3, branch in the same repository, resume A8 after reopen, then send exact reviewed text', async t => {
   const tmp = realpathSync(tmpdir());
   const home = mkdtempSync(path.join(tmp, 'qh-roundtrip-'));
   const cwd = path.join(home, 'project');
@@ -66,7 +67,9 @@ test('preview A3, branch in the same repository, resume A8 after reopen, then se
         tools: ['read'],
       },
     };
+    const inspections = t.mock.method(Workspace.prototype, 'inspect');
     app = await Harness.open(cwd, options);
+    assert.equal(inspections.mock.callCount(), 1, 'first open inspects the checkout once');
     const turns: string[] = [];
     for (let n = 1; n <= 8; n++) {
       if (n === 4) {
@@ -78,10 +81,13 @@ test('preview A3, branch in the same repository, resume A8 after reopen, then se
       turns.push(app.active().turnId);
     }
     const c8 = git('rev-parse', 'HEAD');
+    const beforePreview = inspections.mock.callCount();
     app.preview(turns[2]);
+    assert.equal(inspections.mock.callCount(), beforePreview, 'preview never inspects Git');
     assert.equal(app.active().turnId, turns[7]);
     assert.equal(git('rev-parse', 'HEAD'), c8);
     await app.activate(turns[2], 'after', { forceFork: true });
+    assert.equal(inspections.mock.callCount() - beforePreview, 3, 'check departure, restored files and post-navigation state');
     const b = app.active().ref;
     assert.notEqual(b, 'A');
     assert.equal(git('rev-parse', 'HEAD'), c3);

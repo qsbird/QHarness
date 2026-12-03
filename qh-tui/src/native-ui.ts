@@ -1,13 +1,12 @@
-import {
-  AgentSessionRuntime,
-  InteractiveMode,
-  type AgentSession,
-  type ExtensionContext,
-  type ExtensionFactory,
-  type InteractiveModeOptions,
-  type SessionEntry,
+import { AgentSessionRuntime, InteractiveMode } from './pi-sdk.js';
+import type {
+  AgentSession,
+  ExtensionContext,
+  ExtensionFactory,
+  InteractiveModeOptions,
+  SessionEntry,
 } from '@earendil-works/pi-coding-agent';
-import { Editor } from '@earendil-works/pi-tui';
+import { Editor, setKeybindings, setKittyProtocolActive } from '@earendil-works/pi-tui';
 import type { Harness } from './harness.js';
 import { registerNativeNavigation } from './native-navigation.js';
 import { destinationLine, editorTheme, Workbench } from './tui.js';
@@ -194,7 +193,11 @@ export function createNativeUI() {
       draft = ctx.ui.getEditorText();
     const result = await ctx.ui
       .custom<{ prefill: string } | undefined>(
-        (tui, _theme, _keys, done) => {
+        (tui, _theme, keys, done) => {
+          // The extension editor uses pi-tui directly. Share the native runtime's
+          // configured shortcuts and negotiated input protocol on every opening.
+          setKeybindings(keys);
+          setKittyProtocolActive(tui.terminal.kittyProtocolActive);
           view = new Workbench(
             app!,
             new Editor(tui, editorTheme),

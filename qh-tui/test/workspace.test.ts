@@ -77,6 +77,16 @@ test("full staged and unstaged state roundtrips through a normal commit on B and
   assert.throws(() => w.read(a3, "../elsewhere"));
 });
 
+test("a fork with identical files checks for a late IDE edit before accepting the checkout", t => {
+  const { workspace, put, root } = fixture(t);
+  const source = workspace.capture();
+  workspace.checkout("qharness/B", source, true);
+  assert.equal(workspace.restore(source, undefined, source).id, source.id);
+  put("src", "late IDE edit");
+  assert.throws(() => workspace.restore(source, undefined, source), /外部修改/);
+  assert.equal(fs.readFileSync(path.join(root, "src"), "utf8"), "late IDE edit");
+});
+
 test("a failed restore can snapshot mixed state and restore later", t => {
   const { workspace: w, put } = fixture(t);
   const start = w.capture();

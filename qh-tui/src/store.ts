@@ -47,6 +47,19 @@ export class Store {
       .all(collection)
       .map((row) => JSON.parse(String(row.value)) as T);
   }
+  roundNumber(turnId: string): number {
+    const row = this.db.prepare(`
+      WITH RECURSIVE lineage(id, parent, kind) AS (
+        SELECT id, json_extract(value, '$.parent'), json_extract(value, '$.kind')
+        FROM records WHERE collection = 'turns' AND id = ?
+        UNION
+        SELECT r.id, json_extract(r.value, '$.parent'), json_extract(r.value, '$.kind')
+        FROM lineage JOIN records r ON r.collection = 'turns' AND r.id = lineage.parent
+      )
+      SELECT count(*) AS round FROM lineage WHERE kind NOT IN ('root', 'sync')
+    `).get(turnId)!;
+    return Number(row.round);
+  }
   put(collection: string, id: string, value: unknown) {
     this.db
       .prepare(

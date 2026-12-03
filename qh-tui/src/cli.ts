@@ -1,8 +1,6 @@
 #!/usr/bin/env node
 import { resolve } from 'node:path';
 import { writeSync } from 'node:fs';
-import { Harness } from './harness.js';
-import { createNativeUI } from './native-ui.js';
 
 async function main() {
   const args = process.argv.slice(2);
@@ -12,6 +10,11 @@ async function main() {
   }
   if (args.length !== 1) throw new Error('用法: qh-tui <Git 项目目录>');
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('请在交互式终端中启动 QHarness');
+  process.stdout.write('正在打开项目并核对工作区…\n');
+  const [{ Harness }, { createNativeUI }] = await Promise.all([
+    import('./harness.js'),
+    import('./native-ui.js'),
+  ]);
   const ui = createNativeUI();
   const app = await Harness.open(resolve(args[0]!), { pi: { extensionFactories: [ui.extension] } });
   try {

@@ -93,6 +93,13 @@ export class Workspace {
     }
     catch (error) { if ((error as { status?: number }).status === 1) return null; throw error; }
   }
+  headAndBranch(): { head: string; ref: string | null } {
+    // One Git process can resolve both HEAD and its symbolic name in a linked worktree.
+    const [head, fullRef] = this.git("rev-parse", "HEAD", "--symbolic-full-name", "HEAD").split(/\r?\n/);
+    if (!gitOid.test(head) || !(fullRef === "HEAD" || fullRef?.startsWith("refs/heads/")))
+      throw new Error("无法识别 Git HEAD");
+    return { head, ref: fullRef === "HEAD" ? null : fullRef.slice("refs/heads/".length) };
+  }
   refHead(ref: string): string | null {
     const fullRef = ref.startsWith("refs/heads/") ? ref : "refs/heads/" + ref;
     this.git("check-ref-format", fullRef);
@@ -144,15 +151,21 @@ export class Workspace {
     this.images.set(id, s);
     return s;
   }
-  capture(): Snapshot {
-    this.guard();
-    const ref = this.branch();
-    const head = this.git("rev-parse", "HEAD");
+  inspect(): { blockers: string[] } | { snapshot: Snapshot; ref: string | null } {
+    const blockers = this.blockers();
+    if (blockers.length) return { blockers };
+    const { head, ref } = this.headAndBranch();
     const indexTree = this.git("write-tree");
     const worktree = this.work.capture(indexTree);
-    if (this.branch() !== ref || this.git("rev-parse", "HEAD") !== head || this.git("write-tree") !== indexTree)
+    const end = this.headAndBranch();
+    if (end.head !== head || end.ref !== ref || this.git("write-tree") !== indexTree)
       throw new Error("采集期间 Git 状态已变化");
-    return this.save({ head, indexTree, worktree });
+    return { snapshot: this.save({ head, indexTree, worktree }), ref };
+  }
+  capture(): Snapshot {
+    const state = this.inspect();
+    if ("blockers" in state) throw new Error(state.blockers.join(" / "));
+    return state.snapshot;
   }
   load(id: string): Snapshot {
     if (!gitOid.test(id)) throw new Error("无效的 Git 轮次标识");
@@ -167,9 +180,9 @@ export class Workspace {
     }
     // Resolve only a QHarness-owned, reachable ref; do not interpret user input as a revision expression.
     const ref = "refs/qharness/rounds/" + id;
-    const output = this.git("rev-parse", "--verify", ref + "^{commit}");
-    if (output !== id) throw new Error("轮次 Git 引用损坏: " + id);
-    const [head, indexTree, worktree] = this.git("rev-parse", id + "^1", id + "^2^{tree}", id + "^{tree}").split(/\r?\n/);
+    const [round, head, indexTree, worktree] = this.git("rev-parse", ref + "^{commit}", ref + "^1",
+      ref + "^2^{tree}", ref + "^{tree}").split(/\r?\n/);
+    if (round !== id) throw new Error("轮次 Git 引用损坏: " + id);
     if (![head, indexTree, worktree].every(value => gitOid.test(value))) throw new Error("轮次缺少 Git 对象: " + id);
     const s = { id, head, indexTree, worktree };
     this.images.set(id, s);
@@ -177,7 +190,7 @@ export class Workspace {
     return s;
   }
   checkRestorePaths(from: Snapshot, to: Snapshot): void {
-    this.work.checkRestorePaths(from.worktree, to.worktree);
+    if (from.worktree !== to.worktree) this.work.checkRestorePaths(from.worktree, to.worktree);
   }
   checkout(ref: string, requested: Snapshot, create: boolean): void {
     this.guard();
@@ -199,19 +212,29 @@ export class Workspace {
     this.git("symbolic-ref", "-m", "qharness: activate " + ref, "HEAD", fullRef);
     if (this.git("rev-parse", "HEAD") !== head) throw new Error("切换期间 Git 分支已变化");
   }
-  restore(requested: Snapshot, midpoint?: () => void, expectedWorktree?: Snapshot): void {
-    this.guard();
+  restore(requested: Snapshot, midpoint?: () => void, expectedWorktree?: Snapshot): Snapshot {
     const target = this.load(requested.id);
+    // Conversational forks often share identical files and stage. After switching
+    // HEAD, one fresh inspection verifies the target and detects late IDE edits.
+    if (!midpoint && expectedWorktree?.worktree === target.worktree && expectedWorktree.indexTree === target.indexTree) {
+      const current = this.capture();
+      if (current.id !== target.id) throw new Error("切换后有外部修改，已保留现场并暂停恢复");
+      return current;
+    }
+    this.guard();
     if (this.git("rev-parse", "HEAD") !== target.head) throw new Error("恢复文件前需要激活目标 Git 提交");
     const index = this.git("write-tree");
     const current = this.work.capture(index);
     if (expectedWorktree && (current !== expectedWorktree.worktree || index !== expectedWorktree.indexTree))
       throw new Error("切换后有外部修改，已保留现场并暂停恢复");
-    this.work.restore(current, target.worktree, midpoint);
+    if (current !== target.worktree) this.work.restore(current, target.worktree, midpoint);
+    else midpoint?.();
     if (this.git("rev-parse", "HEAD") !== target.head || this.git("write-tree") !== index)
       throw new Error("恢复期间 Git 状态已变化");
     if (index !== target.indexTree) this.git("read-tree", "-m", "-i", target.indexTree);
-    if (this.capture().id !== target.id) throw new Error("恢复校验失败，请检查磁盘和 Git 状态");
+    const restored = this.capture();
+    if (restored.id !== target.id) throw new Error("恢复校验失败，请检查磁盘和 Git 状态");
+    return restored;
   }
   private fileBlob(s: Snapshot, name: string): string {
     const result = this.git("ls-tree", "-z", s.worktree, "--", ":(literal)" + name);

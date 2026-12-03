@@ -56,6 +56,74 @@ test("native snapshots preserve the real index and leave ignored build products 
   assert.equal(scope.capture(index), a);
 });
 
+test("an index-matching worktree reuses its tree without running git add, including staged edits", t => {
+  const { dir, root, git, put } = project(t);
+  put("代码 🚀/文件 [1]�", "source");
+  git("add", ".");
+  git("-c", "user.name=Test", "-c", "user.email=t@localhost", "commit", "-qm", "initial");
+  const original = git("write-tree");
+  put("src/main", "staged edit");
+  git("add", "src/main");
+  const staged = git("write-tree");
+  put("build/temp.dat", "ignored");
+  const trace = path.join(dir, "git.trace");
+  const scope = new GitWorktree(root, { ...process.env, GIT_TRACE2_EVENT: trace }, path.join(dir, "scratch"));
+  assert.equal(scope.capture(staged), staged);
+  const commands = fs.readFileSync(trace, "utf8").trim().split("\n").map(row => JSON.parse(row));
+  assert.ok(!commands.some(event => event.event === "cmd_name" && event.name === "add"));
+  assert.equal(scope.capture(original), staged);
+  put("new directory/note", "new file");
+  const dirty = scope.capture(staged);
+  assert.equal(git("show", dirty + ":new directory/note"), "new file");
+  fs.unlinkSync(path.join(root, "src/main"));
+  assert.ok(!git("ls-tree", "-r", "--name-only", scope.capture(staged)).includes("src/main"));
+});
+
+test("nested Git metadata in a force-tracked Unicode directory is detected after a clean capture",
+  { skip: process.platform !== "win32" }, t => {
+    const { git, put, scope } = project(t);
+    put(".gitignore", "/生成目录/\n");
+    put("生成目录/main", "tracked despite the ignore rule");
+    git("add", ".gitignore");
+    git("add", "-f", "生成目录/main");
+    const index = git("write-tree");
+    assert.equal(scope.capture(index), index);
+    put("生成目录/.git", "unexpected git metadata");
+    assert.throws(() => scope.capture(index), /嵌套/);
+  });
+
+test("index flags cannot conceal an edit and a shared index still captures the working copy", t => {
+  const { git, put, scope } = project(t);
+  const index = git("write-tree");
+  put("src/main", "external edit");
+  git("config", "core.ignoreStat", "true");
+  git("update-index", "--assume-unchanged", "src/main");
+  assert.throws(() => scope.capture(index), /特殊暂存标志.*src\/main/);
+  git("update-index", "--no-assume-unchanged", "src/main");
+  git("update-index", "--skip-worktree", "src/main");
+  assert.throws(() => scope.capture(index), /特殊暂存标志.*src\/main/);
+  git("update-index", "--no-skip-worktree", "src/main");
+  git("update-index", "--split-index");
+  assert.equal(git("show", scope.capture(index) + ":src/main"), "external edit");
+  assert.equal(git("write-tree"), index);
+});
+
+test("a junction replacing a clean tracked directory is rejected before Git reads the worktree",
+  { skip: process.platform !== "win32" }, t => {
+    const { dir, root, git, scope } = project(t);
+    const index = git("write-tree");
+    assert.equal(scope.capture(index), index);
+    const external = path.join(dir, "external");
+    fs.renameSync(path.join(root, "src"), external);
+    try { fs.symlinkSync(external, path.join(root, "src"), "junction"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+      return t.skip("This sandbox does not permit creating a junction");
+    }
+    assert.throws(() => scope.capture(index), /junction/);
+    assert.equal(fs.readFileSync(path.join(external, "main"), "utf8"), "base");
+  });
+
 test("restore refuses an ignored file or file/directory collision before changing siblings", t => {
   const { git, root, put, scope } = project(t);
   const index = git("write-tree");

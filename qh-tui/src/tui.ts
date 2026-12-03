@@ -101,12 +101,12 @@ function treeRows(turns: readonly Node[], paths: readonly Path[]): TreeRow[] {
     tips.set(p.tip, group);
   }
   const result: TreeRow[] = [];
-  type Visit = { node: Node; indent: string; last: boolean; round: number };
+  type Visit = { node: Node; indent: string; last: boolean; siblings: boolean; round: number };
   const stack: Visit[] = (children.get(null) ?? [])
-    .map((node) => ({ node, indent: '', last: true, round: 0 }))
+    .map((node) => ({ node, indent: '', last: true, siblings: false, round: 0 }))
     .reverse();
   while (stack.length) {
-    const { node, indent, last, round } = stack.pop()!;
+    const { node, indent, last, siblings, round } = stack.pop()!;
     const nextRound = round + (node.kind === 'root' || node.kind === 'sync' ? 0 : 1);
     const prefix = node.parent === null ? '' : indent + (last ? '└─ ' : '├─ ');
     result.push({ turn: node, pathId: node.pathId, prefix, round: nextRound });
@@ -115,12 +115,15 @@ function treeRows(turns: readonly Node[], paths: readonly Path[]): TreeRow[] {
         result.push({ turn: node, pathId: p.id, prefix: prefix + '↳ ', round: nextRound });
     }
     const nested = children.get(node.id) ?? [];
+    // Reserve a column for each fork. A long run of turns on one path stays in view.
+    const childIndent = siblings ? indent + (last ? '   ' : '│  ') : indent;
     for (let i = nested.length - 1; i >= 0; i--) {
       stack.push({
         node: nested[i]!,
         round: nextRound,
         last: i === nested.length - 1,
-        indent: node.parent === null ? '' : indent + (last ? '   ' : '│  '),
+        siblings: nested.length > 1,
+        indent: childIndent,
       });
     }
   }
@@ -154,6 +157,9 @@ export class Workbench implements Component {
   private draftIndex = 0;
   private message = '';
   private working = 0;
+  private tree?: { rows: TreeRow[]; labels: Map<string, string> };
+  private rowIndex = 0;
+  private details?: { text: string; width: number; next: number; lines: string[] };
   private readonly transcriptCache = new Map<string, string>();
 
   constructor(
@@ -170,6 +176,7 @@ export class Workbench implements Component {
     this.editor.invalidate();
   }
   change() {
+    this.tree = undefined;
     this.repaint();
   }
   private enterTree() {
@@ -180,17 +187,28 @@ export class Workbench implements Component {
     this.detailOffset = 0;
     this.viewingEvidence = false;
   }
-  private rowsInTree() {
-    return treeRows(this.app.turns(), this.app.paths());
+  private treeData() {
+    if (!this.tree) {
+      const paths = this.app.paths();
+      this.tree = {
+        rows: treeRows(this.app.turns(), paths),
+        labels: new Map(paths.map((p, i) => [p.id, summary(pathLabel(i) + ' · ' + p.ref)])),
+      };
+    }
+    return this.tree;
   }
   private indexIn(rows: TreeRow[]) {
+    const current = rows[this.rowIndex];
+    if (current?.turn.id === this.highlighted && current.pathId === this.pathHint) return this.rowIndex;
     const idx = rows.findIndex((r) => r.turn.id === this.highlighted && r.pathId === this.pathHint);
-    return idx >= 0
-      ? idx
-      : Math.max(
-          0,
-          rows.findIndex((r) => r.turn.id === this.highlighted)
-        );
+    this.rowIndex =
+      idx >= 0
+        ? idx
+        : Math.max(
+            0,
+            rows.findIndex((r) => r.turn.id === this.highlighted)
+          );
+    return this.rowIndex;
   }
   private select(row: TreeRow) {
     this.highlighted = row.turn.id;
@@ -477,10 +495,11 @@ export class Workbench implements Component {
     }
     if (matchesKey(data, 'right')) this.treeColumn += 16;
     if (matchesKey(data, 'left')) this.treeColumn = Math.max(0, this.treeColumn - 16);
-    const rows = this.rowsInTree();
+    const { rows } = this.treeData();
     if (!rows.length) return;
     const i = this.indexIn(rows);
-    const row = rows[move(data, i, rows.length)]!;
+    this.rowIndex = move(data, i, rows.length);
+    const row = rows[this.rowIndex]!;
     if (row !== rows[i]) this.select(row);
     if (matchesKey(data, 'escape')) {
       if (this.viewingEvidence) {
@@ -511,24 +530,32 @@ export class Workbench implements Component {
     this.scrollDetails(data);
   }
   private clipDetails(text: string, width: number, height: number) {
-    const lines = wrapTextWithAnsi(clean(text), width);
-    this.detailOffset = Math.min(this.detailOffset, Math.max(0, lines.length - height));
-    return lines.slice(this.detailOffset, this.detailOffset + height);
+    if (!this.details || this.details.text !== text || this.details.width !== width)
+      this.details = { text, width, next: 0, lines: [] };
+    const page = this.details;
+    // Tool transcripts can contain thousands of lines. Wrap further lines as the user scrolls.
+    while (page.lines.length < this.detailOffset + height && page.next <= text.length) {
+      const newline = text.indexOf('\n', page.next);
+      const end = newline < 0 ? text.length : newline;
+      for (const line of wrapTextWithAnsi(text.slice(page.next, end), width)) page.lines.push(line);
+      page.next = end + 1;
+    }
+    this.detailOffset = Math.min(this.detailOffset, Math.max(0, page.lines.length - height));
+    return page.lines.slice(this.detailOffset, this.detailOffset + height);
   }
   private treeBody(width: number, height: number) {
-    const rows = this.rowsInTree(),
+    const { rows, labels } = this.treeData(),
       i = this.indexIn(rows),
       current = rows[i];
     if (!current) return ['暂无轮次'];
     const n = Math.max(1, Math.floor(height / 2));
-    const paths = new Map(this.app.paths().map((p, i) => [p.id, pathLabel(i) + ' · ' + p.ref]));
+    const active = this.app.active();
     const list = windowOf(rows, i, n, (r, idx) => {
-      const active = this.app.active();
       const tag = active.turnId === r.turn.id && active.pathId === r.pathId ? ' ●' : '';
       const line =
         (idx === i ? '› ' : '  ') +
         r.prefix +
-        summary(paths.get(r.pathId) ?? r.pathId) +
+        (labels.get(r.pathId) ?? summary(r.pathId)) +
         ' · ' +
         r.round +
         ' ' +
@@ -538,10 +565,11 @@ export class Workbench implements Component {
         summary(r.turn.text);
       return line;
     });
-    this.treeColumn = Math.min(
-      this.treeColumn,
-      Math.max(0, ...list.map((line) => visibleWidth(line) - width))
-    );
+    if (this.treeColumn > 0)
+      this.treeColumn = Math.min(
+        this.treeColumn,
+        Math.max(0, ...list.map((line) => visibleWidth(line) - width))
+      );
     for (let j = 0; j < list.length; j++) {
       const selected = list[j]!.startsWith('›');
       const visible = sliceByColumn(list[j]!, this.treeColumn, width);
@@ -579,7 +607,7 @@ export class Workbench implements Component {
       ...list,
       dim('来源 ' + c.sources.join(' / ')),
       ...this.clipDetails(
-        this.candidateEdits.get(c.id) ?? c.text,
+        clean(this.candidateEdits.get(c.id) ?? c.text),
         width,
         Math.max(1, height - list.length - 1)
       ),
@@ -766,18 +794,16 @@ function pathLabel(index: number) {
   return label || '?';
 }
 
-export function destinationLine(app: Pick<WorkbenchPort, 'active' | 'paths' | 'turns'>) {
+export function destinationLine(
+  app: Pick<WorkbenchPort, 'active' | 'paths'> & { roundNumber(id: string): number }
+) {
   const active = app.active(),
     paths = app.paths();
-  const turns = new Map(app.turns().map((turn) => [turn.id, turn]));
-  let round = 0;
-  for (let t = turns.get(active.turnId); t; t = t.parent ? turns.get(t.parent) : undefined)
-    if (t.kind !== 'root' && t.kind !== 'sync') round++;
   return (
     '发送到 ' +
     pathLabel(paths.findIndex((p) => p.id === active.pathId)) +
     ' · 第 ' +
-    round +
+    app.roundNumber(active.turnId) +
     ' 轮 · ' +
     summary(active.ref)
   );

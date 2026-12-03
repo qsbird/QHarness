@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Editor, ProcessTerminal, TuiAltScreen, stripTerminalSequences } from '@earendil-works/pi-tui';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { nativeStopActions, visibleHistory } from '../src/native-ui.js';
+import { Store } from '../src/store.js';
 import { Workbench, destinationLine, editorTheme, type WorkbenchPort } from '../src/tui.js';
 
 function setup() {
@@ -82,6 +83,43 @@ test('tree returns to the native editor without changing the send target or draf
   assert.deepEqual(calls, []);
 });
 
+test('browsing reuses the tree until a project change and keeps linear history readable', async () => {
+  const { view, app, screen } = setup();
+  const turns = [...app.turns()];
+  const paths = [...app.paths()];
+  const append = (id: string) => {
+    turns.push({ ...turns[1]!, id, parent: paths[0]!.tip, text: 'question-' + id });
+    paths[0] = { ...paths[0]!, tip: id };
+  };
+  for (let i = 3; i <= 200; i++) append('a' + i);
+  let turnReads = 0;
+  let pathReads = 0;
+  app.turns = () => {
+    turnReads++;
+    return turns;
+  };
+  app.paths = () => {
+    pathReads++;
+    return paths;
+  };
+  app.preview = (id) => ({ turn: turns.find((t) => t.id === id)!, transcript: 'evidence-' + id, sources: [] });
+  screen();
+  await view.key('\x1b[F'); // B is the last sibling following A's history.
+  await view.key('\x1b[A');
+  const tip = screen();
+  assert.match(tip, /question-a200/);
+  assert.match(tip, /evidence-a200/);
+  view.invalidate(); // A terminal resize does not change the stored history.
+  screen();
+  assert.deepEqual([turnReads, pathReads], [1, 1]);
+  append('a201');
+  view.change();
+  await view.key('\x1b[B');
+  assert.match(screen(), /evidence-a201/);
+  assert.deepEqual([turnReads, pathReads], [2, 2]);
+  assert.equal(app.active().turnId, 'a2');
+});
+
 test('switching during a task requires explicit stop and switch', async () => {
   const { view, app, calls, screen, exits } = setup();
   await view.key('\x1b[B');
@@ -144,9 +182,27 @@ test('narrow display keeps discoverable key help and preview text scrollable', a
   assert.match(narrow(), /轮次树/);
 });
 
-test('the native destination widget identifies both path and actual Git branch', () => {
+test('the native destination widget counts only visible turns along the receiving lineage', (t) => {
   const { app } = setup();
-  assert.equal(destinationLine(app), '发送到 A · 第 1 轮 · main');
+  const db = new Store(':memory:');
+  t.after(() => db.close());
+  db.atomic(() => {
+    for (const turn of app.turns()) db.put('turns', turn.id, turn);
+    for (let i = 0; i < 1500; i++)
+      db.put('turns', 'side' + i, { parent: i ? 'side' + (i - 1) : 'b2', kind: 'chat' });
+    db.put('turns', 'edit', { parent: 'a2', kind: 'sync' });
+    db.put('turns', 'merged', { parent: 'edit', kind: 'merge' });
+    db.put('turns', 'halted', { parent: 'merged', kind: 'aborted' });
+  });
+  const widget = { active: app.active, paths: app.paths, roundNumber: (id: string) => db.roundNumber(id) };
+  assert.equal(destinationLine(widget), '发送到 A · 第 1 轮 · main');
+  assert.equal(db.roundNumber('base'), 0);
+  assert.equal(db.roundNumber('edit'), 1);
+  assert.equal(db.roundNumber('side1499'), 1501);
+  assert.equal(
+    destinationLine({ ...widget, active: () => ({ pathId: 'B', ref: 'qharness/B', turnId: 'halted' }) }),
+    '发送到 B · 第 3 轮 · qharness/B'
+  );
 });
 
 test('declining native tree abort vetoes its pending navigation even if the task finishes in the dialog', async () => {
