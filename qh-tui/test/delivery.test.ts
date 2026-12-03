@@ -61,9 +61,10 @@ test('B evidence is selected by ancestry and a reviewed delivery survives interr
       },
     };
     app = await Harness.open(cwd, options);
+    app.attachNativeInput();
     const chat = async (text: string, reply: string) => {
       model.setResponses([fauxAssistantMessage(reply)]);
-      await app!.send(text);
+      await app!.nativeSession.prompt(text);
       return app!.active().turnId;
     };
     const common = await chat('ROOT-MESSAGE', 'Common answer');
@@ -122,6 +123,7 @@ test('B evidence is selected by ancestry and a reviewed delivery survives interr
     app = undefined;
     interrupt = false;
     app = await Harness.open(cwd, options);
+    app.attachNativeInput();
     const delivered = await app.sendReviewedMerge(draft.id, reviewed, [draft.candidates[0].id]);
     assert.equal(model.state.callCount, count);
     assert.equal(delivered.parent, target);

@@ -5,12 +5,15 @@ import { Type } from 'typebox';
 import {
   createAgentSession,
   createExtensionRuntime,
+  DefaultResourceLoader,
   defineTool,
   getAgentDir,
   loadProjectContextFiles,
   SessionManager,
   SettingsManager,
   type AgentSession,
+  type AgentSessionServices,
+  type ExtensionFactory,
   type CreateAgentSessionOptions,
   type ResourceLoader,
   type SessionEntry,
@@ -21,7 +24,9 @@ export type PiOptions = Pick<
   'modelRuntime' | 'model' | 'settingsManager' | 'agentDir' | 'tools' | 'resourceLoader'
 > & {
   summaryModel?: string;
+  extensionFactories?: ExtensionFactory[];
 };
+type NativeDispatch = (text: string, dispatch: () => Promise<void>, queued: boolean) => Promise<void>;
 type SnapshotReader = (path: string, offset?: number, limit?: number) => string;
 
 /** Keep Pi's model, credentials, coding prompt and AGENTS files. Dynamic extensions can
@@ -62,8 +67,11 @@ export class PiDriver {
   readonly file: string;
   private toolGuard?: () => void;
   private guardError?: Error;
+  private internalTarget?: string;
+  private readonly originalPrompt: AgentSession['prompt'];
   private constructor(
-    private readonly session: AgentSession,
+    readonly session: AgentSession,
+    readonly services: AgentSessionServices,
     private readonly manager: SessionManager,
     private readonly rootAnchor: string,
     private readonly normalTools: string[],
@@ -71,6 +79,7 @@ export class PiDriver {
     private readonly summaryModel?: string
   ) {
     this.file = manager.getSessionFile()!;
+    this.originalPrompt = session.prompt.bind(session);
     const sdkGuard = session.agent.beforeToolCall;
     session.agent.beforeToolCall = async (context, signal) => {
       const prior = await sdkGuard?.(context, signal);
@@ -108,7 +117,18 @@ export class PiDriver {
     }
     const agentDir = options.agentDir ?? getAgentDir();
     const settings = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
-    const loader = options.resourceLoader ?? sessionResources(cwd, agentDir);
+    let loader: ResourceLoader;
+    if (options.extensionFactories?.length) {
+      loader = new DefaultResourceLoader({
+        cwd,
+        agentDir,
+        settingsManager: settings,
+        extensionFactories: options.extensionFactories,
+        noExtensions: true,
+        disabledBuiltinExtensions: ['mcp'],
+      });
+      await loader.reload();
+    } else loader = options.resourceLoader ?? sessionResources(cwd, agentDir);
     const reader: { current?: SnapshotReader } = {};
     const snapshotTool = defineTool({
       name: 'snapshot_read',
@@ -142,6 +162,14 @@ export class PiDriver {
     session.setActiveToolsByName(normalTools);
     return new PiDriver(
       session,
+      {
+        cwd,
+        agentDir,
+        modelRuntime: session.modelRuntime,
+        settingsManager: settings,
+        resourceLoader: loader,
+        diagnostics: [],
+      },
       manager,
       root.id,
       session.getActiveToolNames(),
@@ -159,12 +187,97 @@ export class PiDriver {
     return this.manager.appendCustomEntry('qh.' + kind, data);
   }
 
+  get silent() {
+    return !!this.reader.current;
+  }
+  isInternalTarget(id: string) {
+    return this.internalTarget === id;
+  }
+  get navigating() {
+    return this.internalTarget !== undefined;
+  }
+
+  /** navigateTree installs messages and tools; Pi otherwise keeps the previous leaf's live model.
+   * Hydrate recorded settings without appending another user selection to the restored branch. */
+  restoreSelection(): void {
+    const ctx = this.manager.buildSessionContext();
+    const choice = this.manager.getBranch().findLast((e) => e.type === 'model_change');
+    const selected = choice && this.session.modelRuntime.getModel(choice.provider, choice.modelId);
+    const model =
+      selected ?? (ctx.model && this.session.modelRuntime.getModel(ctx.model.provider, ctx.model.modelId));
+    if (model) this.session.agent.state.model = model;
+    const levels = this.session.getAvailableThinkingLevels();
+    const level = levels.find((item) => item === ctx.thinkingLevel);
+    if (level) this.session.agent.state.thinkingLevel = level;
+  }
+
+  /** Allow state-only entries after a turn, including /model, /thinking and /compact. */
+  extendsTurn(anchor: string | null, tip: string | null = this.manager.getLeafId()): boolean {
+    if (!tip) return false;
+    const entries = this.manager.getBranch(tip);
+    const i = entries.findIndex((e) => e.id === (anchor ?? this.rootAnchor));
+    return (
+      i >= 0 &&
+      entries
+        .slice(i + 1)
+        .every(
+          (e) =>
+            !(e.type === 'custom' && ['qh.operation', 'qh.turn-end', 'qh.external'].includes(e.customType)) &&
+            !(e.type === 'message' && ['user', 'assistant', 'toolResult'].includes(e.message.role))
+        )
+    );
+  }
+
+  attachInput(dispatch: NativeDispatch): () => void {
+    const original = this.originalPrompt;
+    const steer = this.session.steer,
+      followUp = this.session.followUp;
+    this.session.prompt = async (text, options) => {
+      const command =
+        text.startsWith('/') &&
+        options?.expandPromptTemplates !== false &&
+        this.session.extensionRunner.getCommand(text.slice(1).split(' ', 1)[0]);
+      if (command) return original(text, options);
+      await dispatch(
+        text,
+        async () => {
+          this.guardError = undefined;
+          await original(text, options);
+          if (this.guardError) throw this.guardError;
+          this.checkResponse();
+        },
+        !!options?.streamingBehavior
+      );
+    };
+    // InteractiveMode flushes compaction-time input through these public queue methods.
+    const queue =
+      (mode: 'steer' | 'followUp'): AgentSession['steer'] =>
+      async (text, images, options) => {
+        if (text.startsWith('/') && this.session.extensionRunner.getCommand(text.slice(1).split(' ', 1)[0]))
+          throw Error('请直接执行扩展命令');
+        await this.session.prompt(text, { ...options, images, streamingBehavior: mode });
+        return 'queued';
+      };
+    this.session.steer = queue('steer');
+    this.session.followUp = queue('followUp');
+    return () => {
+      this.session.prompt = original;
+      this.session.steer = steer;
+      this.session.followUp = followUp;
+    };
+  }
+
   async navigate(anchor: string | null): Promise<void> {
     const target = anchor ?? this.rootAnchor;
-    const result = await this.session.navigateTree(target, { summarize: false });
-    if (result.cancelled || result.aborted || this.manager.getLeafId() !== target)
-      throw new Error('Pi 未能恢复到指定轮次');
-    this.session.setActiveToolsByName(this.normalTools);
+    this.internalTarget = target;
+    try {
+      const result = await this.session.navigateTree(target, { summarize: false });
+      if (result.cancelled || result.aborted || this.manager.getLeafId() !== target)
+        throw new Error('Pi 未能恢复到指定轮次');
+      this.session.setActiveToolsByName(this.normalTools);
+    } finally {
+      this.internalTarget = undefined;
+    }
   }
 
   /** Follow only the interrupted operation's entries, regardless of Pi's last persisted leaf. */
@@ -210,12 +323,13 @@ export class PiDriver {
 
   async prompt(text: string): Promise<void> {
     this.guardError = undefined;
-    await this.session.prompt(text, { expandPromptTemplates: false });
+    await this.originalPrompt(text, { expandPromptTemplates: false });
     if (this.guardError) throw this.guardError;
     this.checkResponse();
   }
 
   async sync(text: string, read: SnapshotReader): Promise<void> {
+    const priorTools = this.session.getActiveToolNames();
     this.reader.current = read;
     try {
       this.session.setActiveToolsByName(['snapshot_read']);
@@ -231,7 +345,7 @@ export class PiDriver {
       this.checkResponse();
     } finally {
       delete this.reader.current;
-      this.session.setActiveToolsByName(this.normalTools);
+      this.session.setActiveToolsByName(priorTools);
     }
   }
 
@@ -243,17 +357,6 @@ export class PiDriver {
   }
   answer(): string {
     return this.session.getLastAssistantText() ?? '';
-  }
-
-  onProgress(listener: (text: string) => void): () => void {
-    return this.session.subscribe((event) => {
-      if (this.reader.current) return;
-      if (event.type === 'tool_execution_start') listener('正在执行 ' + event.toolName);
-      if (event.type === 'message_update' && event.message.role === 'assistant') {
-        const text = contentText(event.message.content);
-        if (text) listener(text);
-      }
-    });
   }
 
   /** The first user entry below this operation marker is the durable delivery receipt. */

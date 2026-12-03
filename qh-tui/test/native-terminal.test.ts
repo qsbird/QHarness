@@ -1,0 +1,199 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { stripVTControlCharacters } from 'node:util';
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
+import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
+import type { Terminal } from '@earendil-works/pi-tui';
+import { Harness } from '../src/harness.js';
+import { createNativeUI } from '../src/native-ui.js';
+
+// Only the terminal transport is simulated. Keystrokes run through Pi's editor,
+// autocomplete, command dispatch, model selector and real AgentSession.
+class RecordingTerminal implements Terminal {
+  columns = 110;
+  rows = 38;
+  kittyProtocolActive = false;
+  output = '';
+  key: (s: string) => void = () => {
+    throw Error('terminal is not initialized');
+  };
+  start(onInput: (s: string) => void) {
+    this.key = onInput;
+  }
+  write(s: string) {
+    this.output += stripVTControlCharacters(s);
+  }
+  stop() {}
+  async drainInput() {}
+  moveBy() {}
+  hideCursor() {}
+  showCursor() {}
+  clearLine() {}
+  clearFromCursor() {}
+  clearScreen() {}
+  setTitle() {}
+  setProgress() {}
+  setProgramStatus() {}
+  submit(s: string) {
+    this.key('\x1b[200~' + s + '\x1b[201~');
+    this.key('\r');
+  }
+  async until(condition: () => boolean, label: string) {
+    const start = Date.now();
+    while (!condition()) {
+      if (Date.now() - start > 20_000) throw Error(label + '\n' + this.output.slice(-1600));
+      await delay(25);
+    }
+  }
+}
+
+test('Pi editor selects a model, previews A3 via /qh, then reads A8 with one user dispatch', async () => {
+  const parent = realpathSync(tmpdir());
+  const home = mkdtempSync(path.join(parent, 'qh-ui-'));
+  const root = path.join(home, 'repo');
+  const agentDir = path.join(home, 'agent');
+  const previous = { offline: process.env.PI_OFFLINE, agentDir: process.env.PI_CODING_AGENT_DIR };
+  process.env.PI_OFFLINE = '1';
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  let app: Harness | undefined;
+  let stop: (() => void) | undefined;
+  try {
+    mkdirSync(root);
+    mkdirSync(agentDir);
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+    git('init', '-q', '-b', 'main');
+    git('config', 'core.longpaths', 'true');
+    git('config', 'user.name', 'fixture');
+    git('config', 'user.email', 'fixture@example.invalid');
+    git('config', 'commit.gpgsign', 'false');
+    const filename = path.join(root, 'state.txt');
+    writeFileSync(filename, 'A3-FILES');
+    git('add', 'state.txt');
+    git('commit', '-qm', 'start');
+    const runtime = await ModelRuntime.create({
+      authPath: path.join(home, 'auth.json'),
+      modelsPath: null,
+      modelsStorePath: path.join(home, 'models.json'),
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    });
+    const provider = fauxProvider({
+      provider: 'qh-fixture',
+      models: [{ id: 'first' }, { id: 'second' }],
+      tokensPerSecond: 1_000_000,
+    });
+    runtime.registerNativeProvider(provider.provider);
+    const ui = createNativeUI();
+    app = await Harness.open(root, {
+      watch: false,
+      dataDir: path.join(home, 'db'),
+      pi: {
+        modelRuntime: runtime,
+        model: provider.getModel('first'),
+        agentDir,
+        tools: ['read'],
+        settingsManager: SettingsManager.inMemory({
+          retry: { enabled: false },
+          compaction: { enabled: false },
+        }),
+        extensionFactories: [ui.extension],
+      },
+    });
+    const hidden = 'SILENT-ASSISTANT-TEXT';
+    provider.setResponses(
+      Array.from({ length: 9 }, (_, i) => fauxAssistantMessage(i === 3 ? hidden : 'answer'))
+    );
+    for (let n = 1; n <= 8; n++) {
+      if (n === 4) {
+        writeFileSync(filename, 'A8-FILES');
+        git('add', 'state.txt');
+        git('commit', '-qm', 'A8 code');
+      }
+      await app.send('A-question-' + n);
+    }
+    const a8 = app.active();
+    const terminal = new RecordingTerminal();
+    const mode = ui.createMode(app, { terminal });
+    stop = () => mode.stop();
+    await mode.init();
+    void mode.run();
+    await terminal.until(() => terminal.output.includes('发送到'), 'Missing send target');
+    assert.doesNotMatch(terminal.output, /SILENT-ASSISTANT-TEXT/);
+    terminal.submit('/model qh-fixture/second');
+    await terminal.until(() => app!.nativeSession.model?.id === 'second', 'Native /model failed');
+    const beforePreview = app.turns().length;
+    terminal.key('/');
+    terminal.key('q');
+    terminal.key('h');
+    await terminal.until(() => terminal.output.includes('回看轮次'), 'Missing /qh in Pi autocomplete');
+    terminal.key('\t');
+    terminal.key('\r');
+    await terminal.until(() => terminal.output.includes('轮次树'), '/qh command did not open tree');
+    const preceding = app
+      .turns()
+      .slice()
+      .reverse()
+      .findIndex((t) => t.text === 'A-question-3');
+    assert.ok(preceding > 0);
+    for (let n = 0; n < preceding; n++) terminal.key('\x1b[A');
+    const a3 = app.turns().find((t) => t.text === 'A-question-3')!;
+    await terminal.until(() => terminal.output.includes('预览 ' + a3.id), 'A3 preview did not receive focus');
+    terminal.key('\x1b');
+    await delay(80);
+    assert.deepEqual(app.active(), a8);
+    assert.equal(app.turns().length, beforePreview);
+    const calls: { model: string; last: string }[] = [];
+    provider.setResponses([
+      (ctx, _options, _state, model) => {
+        calls.push({ model: model.id, last: JSON.stringify(ctx.messages.at(-1)) });
+        assert.match(JSON.stringify(ctx.messages), /A-question-8/);
+        return fauxAssistantMessage(fauxToolCall('read', { path: 'state.txt' }), { stopReason: 'toolUse' });
+      },
+      (ctx, _options, _state, model) => {
+        calls.push({ model: model.id, last: JSON.stringify(ctx.messages.at(-1)) });
+        return fauxAssistantMessage('read finished');
+      },
+    ]);
+    terminal.output = '';
+    terminal.key('\x1b[200~read current \x1b[201~');
+    terminal.key('\x1b[17~');
+    await terminal.until(() => terminal.output.includes('轮次树'), 'Could not open tree with a draft');
+    terminal.key('\x1b');
+    await delay(80);
+    terminal.submit('file');
+    await terminal.until(() => app!.active().turnId !== a8.turnId, 'Native dispatch did not finish');
+    const turn = app.preview(app.active().turnId).turn;
+    assert.equal(turn.parent, a8.turnId);
+    assert.equal(turn.text, 'read current file');
+    assert.equal(app.turns().length, beforePreview + 1);
+    assert.deepEqual(
+      calls.map((c) => c.model),
+      ['second', 'second']
+    );
+    assert.match(calls[0].last, /read current file/);
+    assert.match(calls[1].last, /A8-FILES/);
+    provider.setResponses([fauxAssistantMessage(hidden)]);
+    writeFileSync(filename, 'manual edit');
+    await app.syncWorkspace();
+    assert.equal(app.preview(app.active().turnId).turn.kind, 'sync');
+    await delay(80);
+    assert.doesNotMatch(terminal.output, /SILENT-ASSISTANT-TEXT/);
+  } finally {
+    stop?.();
+    await app?.close();
+    for (const [key, val] of [
+      ['PI_OFFLINE', previous.offline],
+      ['PI_CODING_AGENT_DIR', previous.agentDir],
+    ] as const) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+    assert.equal(path.dirname(realpathSync(home)), parent);
+    rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+  }
+});

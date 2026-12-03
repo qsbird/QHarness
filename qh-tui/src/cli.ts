@@ -2,19 +2,20 @@
 import { resolve } from 'node:path';
 import { writeSync } from 'node:fs';
 import { Harness } from './harness.js';
-import { runTui } from './tui.js';
+import { createNativeUI } from './native-ui.js';
 
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--help') || args.includes('-h')) {
-    console.log('用法: qh-tui <Git 项目目录>\nTab 切换轮次树和对话。Ctrl+C 退出。');
+    console.log('用法: qh-tui <Git 项目目录>\n/qh 打开轮次树。F6 带着草稿打开树。Tab 使用 Pi 原生补全。');
     return;
   }
   if (args.length !== 1) throw new Error('用法: qh-tui <Git 项目目录>');
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('请在交互式终端中启动 QHarness');
-  const app = await Harness.open(resolve(args[0]!));
+  const ui = createNativeUI();
+  const app = await Harness.open(resolve(args[0]!), { pi: { extensionFactories: [ui.extension] } });
   try {
-    await runTui(app);
+    await ui.run(app);
   } finally {
     await app.close();
   }

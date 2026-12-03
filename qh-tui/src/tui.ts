@@ -1,7 +1,5 @@
 import {
   Editor,
-  ProcessTerminal,
-  TuiAltScreen,
   matchesKey,
   replaceControlCharacters,
   sliceByColumn,
@@ -44,8 +42,6 @@ export interface WorkbenchPort {
     boundary: 'before' | 'after',
     opts?: { stop?: boolean; forceFork?: boolean; pathId?: string }
   ): Promise<{ prefill: string }>;
-  send(text: string): Promise<unknown>;
-  syncWorkspace(): Promise<unknown>;
   prepareMerge(
     source: string,
     target: string,
@@ -58,14 +54,13 @@ export interface WorkbenchPort {
     stale?: Stale,
     itemTexts?: Record<string, string>
   ): Promise<unknown>;
-  stop(): Promise<unknown>;
   recover(choice: Recovery, parentTurnId?: string): Promise<unknown>;
   recoveryChoices(): Recovery[];
   issue(): string | null;
   watchError(): string | null;
-  liveText?(): string;
   readyDrafts(): readonly Review[];
   busy: boolean;
+  readonly nativeQueued?: number;
 }
 
 const cyan = (s: string) => '\x1b[36m' + s + '\x1b[39m';
@@ -131,20 +126,17 @@ function treeRows(turns: readonly Node[], paths: readonly Path[]): TreeRow[] {
   }
   return result;
 }
-type Screen = 'chat' | 'tree' | 'review' | 'compare' | 'prompt' | 'candidate' | 'sources' | 'drafts';
+type Screen = 'tree' | 'review' | 'compare' | 'prompt' | 'candidate' | 'sources' | 'drafts';
 type Dialog = { kind: 'switch'; request: Switch } | { kind: 'stale' } | { kind: 'recover' };
 type EditorDraft = { text: string; selection: string };
 
 export class Workbench implements Component {
   readonly capturesViewportInput = true;
-  private screen: Screen = 'chat';
+  private screen: Screen = 'tree';
   private dialog?: Dialog;
   private highlighted = '';
   private pathHint = '';
   private source?: { id: string; pathId: string };
-  private chatKey = '';
-  private readonly drafts = new Map<string, string>();
-  private chatOffset = 0;
   private detailOffset = 0;
   private treeColumn = 0;
   private help = false;
@@ -169,36 +161,18 @@ export class Workbench implements Component {
     private editor: Editor,
     private rows: () => number,
     private repaint: () => void,
-    private quit: () => void
+    private close: (result?: { prefill: string }) => void
   ) {
     this.editor.disableSubmit = true;
-    this.enterChat();
+    this.enterTree();
   }
   invalidate() {
     this.editor.invalidate();
   }
-  private activeKey() {
-    const a = this.app.active();
-    return a.pathId + '/' + a.turnId;
-  }
-  private remember() {
-    if (this.screen === 'chat') this.drafts.set(this.chatKey, this.editor.getExpandedText());
-  }
-  private enterChat(prefill?: string) {
-    this.screen = 'chat';
-    this.chatKey = this.activeKey();
-    this.chatOffset = 0;
-    this.editor.setText(editable(prefill || this.drafts.get(this.chatKey) || ''));
-  }
   change() {
-    if (this.screen === 'chat' && this.activeKey() !== this.chatKey) {
-      this.remember();
-      this.enterChat();
-    }
     this.repaint();
   }
   private enterTree() {
-    this.remember();
     const a = this.app.active();
     this.screen = 'tree';
     this.highlighted = a.turnId;
@@ -258,21 +232,7 @@ export class Workbench implements Component {
         pathId: req.pathId,
       });
       this.source = undefined;
-      this.enterChat(res.prefill);
-    });
-  }
-  private async submitChat() {
-    if (this.app.busy || this.working || this.app.issue()) return;
-    const text = this.editor.getExpandedText();
-    if (!text.trim()) return;
-    const key = this.chatKey;
-    await this.action(async () => {
-      await this.app.send(text);
-      this.drafts.delete(key);
-      if (this.screen === 'chat' && this.chatKey === key) {
-        this.editor.setText('');
-        this.enterChat();
-      }
+      this.close({ prefill: res.prefill });
     });
   }
   private openReview(draft: Review) {
@@ -354,7 +314,7 @@ export class Workbench implements Component {
         throw e;
       }
       this.review = undefined;
-      this.enterChat();
+      this.close({ prefill: '' });
     });
   }
   private showSources(ids: string[], back: 'review' | 'tree') {
@@ -391,7 +351,7 @@ export class Workbench implements Component {
             choice,
             choice === 'attach' && this.screen === 'tree' ? this.highlighted : undefined
           );
-          this.enterChat();
+          this.close({ prefill: '' });
         });
       }
     }
@@ -404,10 +364,9 @@ export class Workbench implements Component {
   }
   async key(data: string) {
     try {
-      if (!['chat', 'prompt', 'candidate'].includes(this.screen) && /^[A-Z]$/.test(data))
-        data = data.toLowerCase();
+      if (!['prompt', 'candidate'].includes(this.screen) && /^[A-Z]$/.test(data)) data = data.toLowerCase();
       if (matchesKey(data, 'ctrl+c')) {
-        this.quit();
+        if (!this.working) this.close();
         return;
       }
       if (matchesKey(data, 'f1')) {
@@ -429,33 +388,7 @@ export class Workbench implements Component {
         this.dialog = { kind: 'recover' };
         return;
       }
-      if (
-        (this.screen === 'tree' || this.screen === 'chat') &&
-        (matchesKey(data, 'tab') || matchesKey(data, 'ctrl+t'))
-      ) {
-        this.screen === 'chat' ? this.enterTree() : this.enterChat();
-        return;
-      }
-      if (this.screen === 'chat') {
-        if (matchesKey(data, 'pageUp') || matchesKey(data, 'pageDown')) {
-          this.chatOffset = Math.max(
-            0,
-            this.chatOffset + (matchesKey(data, 'pageUp') ? 1 : -1) * Math.max(2, this.rows() - 8)
-          );
-          return;
-        }
-        if (matchesKey(data, 'escape') && this.app.busy) {
-          await this.action(async () => {
-            await this.app.stop();
-          });
-          return;
-        }
-        if (matchesKey(data, 'enter')) {
-          await this.submitChat();
-          return;
-        }
-        if (!this.app.busy && !this.working) this.editor.handleInput(data);
-      } else if (this.screen === 'tree') await this.treeKey(data);
+      if (this.screen === 'tree') await this.treeKey(data);
       else if (this.screen === 'prompt' || this.screen === 'candidate') {
         if (this.working) return;
         if (matchesKey(data, 'escape')) {
@@ -537,8 +470,9 @@ export class Workbench implements Component {
       this.detailOffset = Math.max(0, this.detailOffset - Math.max(1, Math.floor(this.rows() / 3)));
   }
   private async treeKey(data: string) {
+    if (this.working) return;
     if (data === 'q') {
-      this.quit();
+      this.close();
       return;
     }
     if (matchesKey(data, 'right')) this.treeColumn += 16;
@@ -553,7 +487,7 @@ export class Workbench implements Component {
         this.viewingEvidence = false;
         this.screen = 'sources';
       } else if (this.source) this.source = undefined;
-      else this.enterChat();
+      else this.close();
       return;
     }
     if (data === 'e') this.showSources(this.app.preview(row.turn.id).sources, 'tree');
@@ -587,7 +521,7 @@ export class Workbench implements Component {
       current = rows[i];
     if (!current) return ['暂无轮次'];
     const n = Math.max(1, Math.floor(height / 2));
-    const paths = new Map(this.app.paths().map((p) => [p.id, p.ref]));
+    const paths = new Map(this.app.paths().map((p, i) => [p.id, pathLabel(i) + ' · ' + p.ref]));
     const list = windowOf(rows, i, n, (r, idx) => {
       const active = this.app.active();
       const tag = active.turnId === r.turn.id && active.pathId === r.pathId ? ' ●' : '';
@@ -696,53 +630,12 @@ export class Workbench implements Component {
     this.detailOffset = Math.min(this.detailOffset, Math.max(0, text.length - height + 1));
     return [header, ...text.slice(this.detailOffset, this.detailOffset + Math.max(0, height - 1))];
   }
-  private chatBody(width: number, height: number) {
-    const all = this.app.turns(),
-      byId = new Map(all.map((t) => [t.id, t]));
-    const lineage: Node[] = [];
-    for (let t = byId.get(this.app.active().turnId); t; t = t.parent ? byId.get(t.parent) : undefined)
-      lineage.push(t);
-    const a = this.app.active();
-    const round = lineage.filter((t) => t.kind !== 'sync' && t.kind !== 'root').length;
-    const composer = this.editor.render(width);
-    const n = Math.min(composer.length, Math.max(1, Math.floor(height / 2)));
-    const capacity = Math.max(0, height - n - 1);
-    const chunks: string[][] = [];
-    let lineCount = 0;
-    const live = this.app.liveText?.();
-    if (live) {
-      const latest = wrapTextWithAnsi(clean(live), width);
-      chunks.push(latest);
-      lineCount = latest.length;
-    }
-    for (const t of lineage) {
-      if (t.kind === 'root' || t.kind === 'sync') continue;
-      const transcript = this.evidence(t.id) || clean(t.text + '\n' + t.answer);
-      const chunk = [dim(kinds[t.kind] + ' · ' + t.id), ...wrapTextWithAnsi(transcript, width)];
-      chunks.push(chunk);
-      lineCount += chunk.length;
-      if (lineCount >= capacity + this.chatOffset) break;
-    }
-    this.chatOffset = Math.min(this.chatOffset, Math.max(0, lineCount - capacity));
-    const end = lineCount - this.chatOffset;
-    const lines = chunks
-      .reverse()
-      .flat()
-      .slice(Math.max(0, end - capacity), end);
-    while (lines.length < capacity) lines.push('');
-    return [
-      ...lines,
-      bold('发送到 ' + summary(a.ref) + ' · 第 ' + round + ' 轮 · ' + a.turnId),
-      ...composer.slice(-n),
-    ];
-  }
   render(inputWidth: number): string[] {
     const width = Math.max(1, inputWidth),
       h = Math.max(3, this.rows());
-    const editing = this.screen === 'chat' || this.screen === 'candidate' || this.screen === 'prompt';
+    const editing = this.screen === 'candidate' || this.screen === 'prompt';
     this.editor.focused = editing && !this.dialog && !this.help;
     const titles: Record<Screen, string> = {
-      chat: '对话',
       tree: '轮次树',
       review: '合入 Review',
       compare: '分支对照',
@@ -753,8 +646,7 @@ export class Workbench implements Component {
     };
     const title = bold('QHarness  /  ' + titles[this.screen]);
     const hints: Record<Screen, string> = {
-      chat: 'Enter 发送 · Shift+Enter 换行 · Tab 树 · PgUp/PgDn 历史 · Esc 停止 · Ctrl+C 退出',
-      tree: '↑↓ 预览 · Enter 继续 · F 分叉 · R 改写 · M 来源/目标 · E 来源 · D 草稿 · Tab 对话 · ←→ 平移 · PgUp/PgDn 预览正文 · Q 退出',
+      tree: '↑↓ 预览 · Enter 继续 · F 分叉 · R 改写 · M 来源/目标 · E 来源 · D 草稿 · Esc 返回对话 · ←→ 平移 · PgUp/PgDn 预览正文 · Q 关闭轮次树',
       review: '↑↓ 选择 · 空格 勾选 · I 改写 · E 来源 · C 对照 · V 已采纳 · Enter 审最终提示词 · Esc 树',
       compare: 'PgUp/PgDn 浏览两条路径的证据 · Esc 返回审阅',
       prompt: 'Enter 恢复目标并发送 · Shift+Enter 换行 · Esc 返回逐项审阅',
@@ -764,7 +656,7 @@ export class Workbench implements Component {
     };
     if (this.help) {
       const helpLines = wrapTextWithAnsi(
-        (hints[this.screen] + ' · F4 处理工作区阻碍 · Ctrl+C 退出').split(' · ').join('\n'),
+        (hints[this.screen] + ' · F4 处理工作区阻碍 · Ctrl+C 关闭').split(' · ').join('\n'),
         width
       );
       this.helpOffset = Math.min(this.helpOffset, Math.max(0, helpLines.length - h + 2));
@@ -781,7 +673,13 @@ export class Workbench implements Component {
     else if (this.app.watchError()) notices.push('⚠ ' + summary(this.app.watchError()!));
     if (this.message) notices.push(summary(this.message));
     if (this.working || this.app.busy) notices.push('处理中…');
-    if (this.dialog?.kind === 'switch') notices.push('任务仍在运行。Y 停止并切换 · Esc 继续当前任务');
+    if (this.dialog?.kind === 'switch') {
+      const queued = this.app.nativeQueued ?? 0;
+      notices.push(
+        (queued ? '将取消当前路径排队的 ' + queued + ' 条消息。' : '任务仍在运行。') +
+          'Y 停止并切换 · Esc 继续当前任务'
+      );
+    }
     if (this.dialog?.kind === 'stale')
       notices.push('接收分支已推进。1 发至最新位置 · 2 从原目标分叉 · Esc 返回');
     if (this.dialog?.kind === 'recover') {
@@ -800,9 +698,6 @@ export class Workbench implements Component {
     switch (this.screen) {
       case 'tree':
         body = this.treeBody(width, room);
-        break;
-      case 'chat':
-        body = this.chatBody(width, room);
         break;
       case 'review':
         body = this.reviewBody(width, room);
@@ -863,35 +758,27 @@ function windowOf<T>(
   return items.slice(start, start + count).map((item, i) => line(item, start + i));
 }
 
-export async function runTui(
-  app: WorkbenchPort & { onChange(listener: () => void): () => void }
-): Promise<void> {
-  const terminal = new ProcessTerminal();
-  const tui = new TuiAltScreen(terminal, true);
-  const editor = new Editor(tui, editorTheme);
-  let finish!: () => void;
-  const done = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
-  const view = new Workbench(
-    app,
-    editor,
-    () => terminal.rows,
-    () => tui.requestRender(),
-    finish
+/** Stable display names for paths in their persisted creation order. */
+function pathLabel(index: number) {
+  let label = '';
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26))
+    label = String.fromCharCode(65 + ((n - 1) % 26)) + label;
+  return label || '?';
+}
+
+export function destinationLine(app: Pick<WorkbenchPort, 'active' | 'paths' | 'turns'>) {
+  const active = app.active(),
+    paths = app.paths();
+  const turns = new Map(app.turns().map((turn) => [turn.id, turn]));
+  let round = 0;
+  for (let t = turns.get(active.turnId); t; t = t.parent ? turns.get(t.parent) : undefined)
+    if (t.kind !== 'root' && t.kind !== 'sync') round++;
+  return (
+    '发送到 ' +
+    pathLabel(paths.findIndex((p) => p.id === active.pathId)) +
+    ' · 第 ' +
+    round +
+    ' 轮 · ' +
+    summary(active.ref)
   );
-  const off = app.onChange(() => view.change());
-  process.once('SIGINT', finish);
-  process.once('SIGTERM', finish);
-  try {
-    tui.setLayoutRoot(view);
-    tui.setFocus(view);
-    tui.start();
-    await done;
-  } finally {
-    off();
-    process.off('SIGINT', finish);
-    process.off('SIGTERM', finish);
-    tui.stop({ preserveScreen: true });
-  }
 }

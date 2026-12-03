@@ -66,10 +66,10 @@ export class Harness {
   private stopping = false;
   private closing = false;
   private warning: string | null = null;
-  private progress = '';
-  private releaseProgress?: () => void;
   private unsupported: string | null = null;
   private closed = false;
+  private inputEpoch = 0;
+  private waitingInputs = 0;
   private constructor(
     private db: Store,
     private ws: Workspace,
@@ -96,18 +96,32 @@ export class Harness {
       fs.mkdirSync(dir, { recursive: true });
       db = new Store(path.join(dir, 'tree.sqlite'));
       const ws = new Workspace(root, path.join(dir, 'snapshots'));
-      pi = await PiDriver.open(root, path.join(dir, 'pi'), db.get<string>('meta', 'piFile'), opts.pi);
-      const app = new Harness(db, ws, pi, lock, opts);
+      let app: Harness;
+      const options = opts.pi?.extensionFactories?.length
+        ? {
+            ...opts.pi,
+            extensionFactories: [
+              ...opts.pi.extensionFactories,
+              (api: import('@earendil-works/pi-coding-agent').ExtensionAPI) => {
+                api.on('model_select', () => {
+                  app?.rememberCursor();
+                });
+                api.on('thinking_level_select', () => {
+                  app?.rememberCursor();
+                });
+                api.on('session_compact', () => {
+                  app?.rememberCursor();
+                });
+              },
+            ],
+          }
+        : opts.pi;
+      pi = await PiDriver.open(root, path.join(dir, 'pi'), db.get<string>('meta', 'piFile'), options);
+      app = new Harness(db, ws, pi, lock, opts);
       pi.setToolGuard(() => {
         const expected = app.active().ref;
         if (ws.branch() !== expected || app.stopping)
           throw Error('工具已停止：Git 分支与本轮发送目标不一致或本轮已被中止');
-      });
-      app.releaseProgress = pi.onProgress((text) => {
-        if (app.running && app.value<RunJob>('run')?.kind !== 'sync') {
-          app.progress = text;
-          app.changed();
-        }
       });
       await app.startup();
       if (opts.watch !== false) app.watch(root);
@@ -149,6 +163,101 @@ export class Harness {
     if (!a) throw Error('尚未激活');
     return a;
   }
+  get nativeSession() {
+    return this.pi.session;
+  }
+  get nativeServices() {
+    return this.pi.services;
+  }
+  get nativeSilent() {
+    return this.pi.silent;
+  }
+  get nativeQueued() {
+    return this.waitingInputs;
+  }
+  isInternalPiTarget(id: string) {
+    return this.pi.isInternalTarget(id);
+  }
+
+  private rememberCursor() {
+    if (this.running || this.closed || this.pi.navigating || this.value('switch')) return;
+    const a = this.value<Position>('active'),
+      tip = this.pi.leaf();
+    if (a && tip && tip !== a.anchor && this.pi.extendsTurn(a.anchor, tip))
+      this.db.put('pi-cursors', a.pathId + '/' + a.turnId, tip);
+  }
+
+  private async restoreCursor(a: Position, allowCurrent = false) {
+    const tail = this.db.get<string>('pi-cursors', a.pathId + '/' + a.turnId);
+    if (allowCurrent && this.pi.extendsTurn(a.anchor)) return;
+    await this.pi.navigate(tail && this.pi.extendsTurn(a.anchor, tail) ? tail : a.anchor);
+    this.pi.restoreSelection();
+  }
+
+  private checkNativeWork() {
+    if (this.pi.session.isBashRunning || this.pi.session.isCompacting)
+      throw Error('请先完成或取消 Pi 的终端命令或压缩，再切换轮次');
+  }
+
+  attachNativeInput(): () => void {
+    const detach = this.pi.attachInput(async (text, dispatch, queued) => {
+      const intended = this.active().pathId;
+      const epoch = this.inputEpoch;
+      let waiting = queued;
+      if (waiting) {
+        this.waitingInputs++;
+        this.changed();
+      }
+      const started = () => {
+        if (waiting) {
+          waiting = false;
+          this.waitingInputs--;
+          this.changed();
+        }
+      };
+      const submission = this.serial(async () => {
+        // Pi announces compaction_end just before releasing its compaction controller.
+        if (queued && this.pi.session.isCompacting) await this.pi.session.waitForIdle();
+        started();
+        if (epoch !== this.inputEpoch) return;
+        this.checkNativeWork();
+        await this.reconcile(false);
+        this.guard();
+        if (this.active().pathId !== intended || epoch !== this.inputEpoch)
+          throw Error('发送位置已变化，原路径的消息已取消');
+        await this.run('chat', text, this.ws.load(this.active().snapshot), undefined, [], dispatch);
+      }).finally(started);
+      if (queued) {
+        // Pi's editor expects a queue submission to complete immediately.
+        void submission.catch((e) => {
+          this.warning = errorText(e);
+          this.changed();
+        });
+      } else await submission;
+    });
+    const session = this.pi.session;
+    const execute = session.executeBash.bind(session);
+    session.executeBash = async (...args) => {
+      const a = this.active();
+      this.guard();
+      if (this.running || this.stopping || this.pi.navigating || session.isCompacting)
+        throw Error('请等待当前任务结束后再执行终端命令');
+      return this.serial(async () => {
+        this.guard();
+        this.checkNativeWork();
+        const now = this.active();
+        if (a.pathId !== now.pathId || a.turnId !== now.turnId || this.ws.branch() !== a.ref)
+          throw Error('终端命令的 Git 分支或发送位置已经改变');
+        const result = await execute(...args);
+        this.rememberCursor();
+        return result;
+      });
+    };
+    return () => {
+      detach();
+      session.executeBash = execute;
+    };
+  }
   paths() {
     return this.db.list<Branch>('paths');
   }
@@ -160,9 +269,6 @@ export class Harness {
   }
   get busy() {
     return this.running;
-  }
-  liveText() {
-    return this.progress;
   }
   watchError() {
     return this.warning;
@@ -268,7 +374,12 @@ export class Harness {
     }
     if (this.value('hold')) return;
     await this.reconcile(true);
-    if (!this.issue()) await this.pi.navigate(this.active().anchor);
+    if (!this.issue()) {
+      const a = this.active();
+      const saved = this.db.get<string>('pi-cursors', a.pathId + '/' + a.turnId);
+      await this.restoreCursor(a, !saved);
+      this.pi.restoreSelection();
+    }
   }
   private matches(pos: Position, s: Snapshot) {
     return this.ws.branch() === pos.ref && this.ws.load(pos.snapshot).id === s.id;
@@ -308,12 +419,14 @@ export class Harness {
 
   private watch(root: string) {
     const checkWriter = () => {
-      if (!this.running || this.stopping || this.closing) return;
+      if ((!this.running && !this.pi.session.isBashRunning) || this.stopping || this.closing) return;
       try {
         if (this.ws.branch() === this.active().ref) return;
       } catch (e) {
         this.warning = errorText(e);
       }
+      if (this.pi.session.isBashRunning) this.pi.session.abortBash();
+      if (!this.running) return;
       this.stopping = true;
       void this.pi.abort().catch((e) => {
         this.warning = errorText(e);
@@ -383,6 +496,7 @@ export class Harness {
   }
   async syncWorkspace() {
     return this.serial(async () => {
+      if (this.pi.session.isBashRunning || this.pi.session.isCompacting) return;
       await this.reconcile(false);
     });
   }
@@ -421,6 +535,12 @@ export class Harness {
     });
   }
   async stop() {
+    this.inputEpoch++;
+    if (this.pi.session.isBashRunning) this.pi.session.abortBash();
+    if (this.pi.session.isCompacting) {
+      this.pi.session.abortCompaction();
+      this.pi.session.abortBranchSummary();
+    }
     if (this.running) {
       this.stopping = true;
       await this.pi.abort();
@@ -432,7 +552,8 @@ export class Harness {
     text: string,
     fixed: Snapshot,
     draft?: string,
-    selections: Candidate[] = []
+    selections: Candidate[] = [],
+    nativeDispatch?: () => Promise<void>
   ) {
     const a = this.active();
     const job: RunJob = {
@@ -448,7 +569,7 @@ export class Harness {
     this.running = true;
     this.stopping = false;
     try {
-      await this.pi.navigate(a.anchor);
+      await this.restoreCursor(a, true);
       if (!this.matches({ ...a, snapshot: fixed.id }, this.ws.capture()))
         throw Error('输入目标的工作区又有变化，请等待同步后再次发送');
       this.set('run', job);
@@ -460,6 +581,7 @@ export class Harness {
         if (this.stopping) throw Error('已停止');
         if (kind === 'sync')
           await this.pi.sync(text, (name, offset, limit) => this.ws.read(fixed, name, offset, limit));
+        else if (nativeDispatch) await nativeDispatch();
         else await this.pi.prompt(text);
       } catch (e) {
         failure = errorText(e);
@@ -477,7 +599,6 @@ export class Harness {
     } finally {
       this.running = false;
       this.stopping = false;
-      this.progress = '';
       this.changed();
     }
   }
@@ -517,7 +638,7 @@ export class Harness {
     return this.db.get<Candidate[]>('adoptions', turnId) ?? [];
   }
   private async finishSwitch(job: SwitchJob) {
-    await this.pi.navigate(job.to.anchor);
+    await this.restoreCursor(job.to);
     this.opts.fault?.('after-navigate');
     if (!this.matches(job.to, this.ws.capture())) throw Error('恢复期间工作区再次变化，已保全两端快照');
     this.db.atomic(() => {
@@ -531,6 +652,8 @@ export class Harness {
     const to = dbPos(branch, node),
       from = this.active();
     if (from.turnId === to.turnId && from.pathId === to.pathId && this.matches(to, source)) return;
+    this.checkNativeWork();
+    this.rememberCursor();
     const job: SwitchJob = { from, to, branch };
     const target = this.ws.load(to.snapshot);
     this.ws.checkRestorePaths(source, target);
@@ -562,6 +685,7 @@ export class Harness {
     boundary: 'before' | 'after',
     options: { stop?: boolean; forceFork?: boolean; pathId?: string } = {}
   ) {
+    this.checkNativeWork();
     if (this.running) {
       if (!options.stop) throw Error('任务正在运行。请选择停止并切换');
       await this.stop();
@@ -604,6 +728,7 @@ export class Harness {
   }
   async recover(choice: 'original' | 'target' | 'attach', parentId?: string) {
     return this.serial(async () => {
+      this.checkNativeWork();
       const blocked = this.ws.blockers();
       this.unsupported = blocked.join('，') || null;
       if (this.unsupported) throw Error(this.unsupported);
@@ -761,6 +886,7 @@ export class Harness {
     itemTexts: Record<string, string> = {}
   ) {
     return this.serial(async () => {
+      this.checkNativeWork();
       const draft = this.draft(id);
       if (draft.delivered) return this.turn(draft.delivered);
       if (!reviewedText.trim()) throw Error('请输入审核后的完整提示词');
@@ -784,6 +910,7 @@ export class Harness {
 
   async close() {
     if (this.closed) return;
+    this.rememberCursor();
     this.closing = true;
     clearTimeout(this.timer);
     for (const w of this.watchers) w.close();
@@ -791,7 +918,6 @@ export class Harness {
       await this.stop();
     } finally {
       this.closed = true;
-      this.releaseProgress?.();
       this.listeners.clear();
       try {
         this.pi.dispose();

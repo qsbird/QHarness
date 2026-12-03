@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Editor, ProcessTerminal, TuiAltScreen, stripTerminalSequences } from '@earendil-works/pi-tui';
-import { Workbench, editorTheme, type WorkbenchPort } from '../src/tui.js';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { nativeStopActions, visibleHistory } from '../src/native-ui.js';
+import { Workbench, destinationLine, editorTheme, type WorkbenchPort } from '../src/tui.js';
 
 function setup() {
   const make = (id: string, parent: string | null, pathId: string) => ({
@@ -35,10 +37,6 @@ function setup() {
       active = { ...active, turnId: id, pathId, ref: paths.find((p) => p.id === pathId)!.ref };
       return { prefill: boundary === 'before' ? 'rewrite-me' : '' };
     },
-    send: async (t) => {
-      calls.push(t);
-    },
-    syncWorkspace: async () => {},
     prepareMerge: async (s, t) => ({
       id: 'draft',
       source: s,
@@ -54,7 +52,6 @@ function setup() {
     sendReviewedMerge: async (id, t, items, stale) => {
       calls.push([id, t, items.join(','), stale].join('|'));
     },
-    stop: async () => {},
     recover: async () => {},
     issue: () => null,
     recoveryChoices: () => [],
@@ -63,35 +60,30 @@ function setup() {
   };
   const tui = new TuiAltScreen(new ProcessTerminal());
   const editor = new Editor(tui, editorTheme);
+  const exits: Array<{ prefill: string } | undefined> = [];
   const view = new Workbench(
     app,
     editor,
     () => 20,
     () => {},
-    () => {}
+    (result) => exits.push(result)
   );
   const screen = () => stripTerminalSequences(view.render(110).join('\n'));
-  return { view, app, calls, screen, editor, paths };
+  return { view, app, calls, screen, editor, paths, exits };
 }
 
-test('history preview leaves the send target and draft alone', async () => {
-  const { view, screen, editor, calls } = setup();
-  editor.setText('draft for A');
-  await view.key('\t');
+test('tree returns to the native editor without changing the send target or draft', async () => {
+  const { view, screen, exits, calls, app } = setup();
   await view.key('\x1b[B');
   assert.match(screen(), /evidence-b2/);
-  assert.doesNotMatch(screen(), /draft for A/);
+  assert.equal(app.active().turnId, 'a2');
+  await view.key('\x1b');
+  assert.deepEqual(exits, [undefined]);
   assert.deepEqual(calls, []);
-  await view.key('\t');
-  assert.match(screen(), /draft for A/);
-  assert.doesNotMatch(screen(), /evidence-b2/);
-  await view.key('\r');
-  assert.deepEqual(calls, ['draft for A']);
 });
 
 test('switching during a task requires explicit stop and switch', async () => {
-  const { view, app, calls, screen } = setup();
-  await view.key('\t');
+  const { view, app, calls, screen, exits } = setup();
   await view.key('\x1b[B');
   app.busy = true;
   await view.key('\r');
@@ -101,12 +93,11 @@ test('switching during a task requires explicit stop and switch', async () => {
   await view.key('r');
   await view.key('y');
   assert.deepEqual(calls, ['activate b2 before true']);
-  assert.match(screen(), /rewrite-me/);
+  assert.deepEqual(exits, [{ prefill: 'rewrite-me' }]);
 });
 
 test('Review shows actual final text and requires a choice when target advances', async () => {
   const { view, screen, editor, calls, paths } = setup();
-  await view.key('\t');
   await view.key('\x1b[B');
   await view.key('m');
   await view.key('\x1b[A');
@@ -142,7 +133,6 @@ test('narrow display keeps discoverable key help and preview text scrollable', a
     ...original(id),
     transcript: Array.from({ length: 45 }, (_, i) => 'evidence-line-' + i).join('\n'),
   });
-  await view.key('\t');
   const narrow = () => stripTerminalSequences(view.render(22).join('\n'));
   assert.match(narrow(), /F1 键位/);
   assert.match(narrow(), /evidence-line-0/);
@@ -152,4 +142,56 @@ test('narrow display keeps discoverable key help and preview text scrollable', a
   assert.match(narrow(), /←→ 平移/);
   await view.key('\x1b');
   assert.match(narrow(), /轮次树/);
+});
+
+test('the native destination widget identifies both path and actual Git branch', () => {
+  const { app } = setup();
+  assert.equal(destinationLine(app), '发送到 A · 第 1 轮 · main');
+});
+
+test('declining native tree abort vetoes its pending navigation even if the task finishes in the dialog', async () => {
+  const calls: string[] = [];
+  const app = {
+    busy: true,
+    nativeQueued: 0,
+    stop: async () => {
+      calls.push('stop');
+    },
+  };
+  const session = {
+    abort: async () => {
+      calls.push('abort');
+    },
+    navigateTree: async () => {
+      calls.push('navigate');
+      return { cancelled: false };
+    },
+  };
+  const view = nativeStopActions(app, session, async () => {
+    calls.push('confirm');
+    app.busy = false;
+    return false;
+  });
+  await view.abort();
+  assert.deepEqual(await view.navigateTree('earlier'), { cancelled: true });
+  assert.deepEqual(calls, ['confirm']);
+  await view.navigateTree('another');
+  await view.abort();
+  assert.deepEqual(calls, ['confirm', 'navigate', 'abort']);
+});
+
+test('native replay hides only silent input, assistant and tool entries, including a compacted prefix', () => {
+  const manager = SessionManager.inMemory();
+  manager.appendCustomEntry('qh.operation', { kind: 'sync' });
+  manager.appendCustomMessageEntry('qh.workspace-sync', 'sync evidence', false);
+  const hidden = manager.appendMessage({ role: 'user', content: 'internal result', timestamp: 10 });
+  manager.appendCustomEntry('qh.turn-end', { status: 'complete' });
+  const visible = manager.appendMessage({ role: 'user', content: 'next question', timestamp: 11 });
+  const branch = manager.getBranch();
+  const afterCompaction = branch.filter((entry) => entry.id === visible || entry.id === hidden);
+  assert.deepEqual(
+    visibleHistory(afterCompaction, branch).map((e) => e.id),
+    [visible]
+  );
+  assert.equal(manager.buildSessionContext().messages.length, 3);
 });
