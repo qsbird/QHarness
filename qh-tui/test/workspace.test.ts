@@ -44,10 +44,11 @@ test("full staged and unstaged state roundtrips through a normal commit on B and
   put("build/cache", Buffer.from([0, 8, 255, 128]));
   fs.mkdirSync(path.join(root, "empty"));
   const a3 = w.capture();
-  assert.equal(git("show", a3.id + ":src"), "worktree-only");
-  assert.equal(git("show", a3.id + "^2:src"), "index-only");
-  assert.equal(git("rev-parse", a3.id + "^1"), a3.head);
-  assert.equal(git("ls-tree", "-r", "--name-only", a3.id, "--", "build"), "");
+  assert.equal(git("log", "--all", "--format=%s"), "c3");
+  assert.equal(git("show", a3.id + ":worktree/src"), "worktree-only");
+  assert.equal(git("show", a3.id + ":index/src"), "index-only");
+  assert.equal(git("rev-parse", a3.id + ":head"), a3.head);
+  assert.equal(git("ls-tree", "-r", "--name-only", a3.worktree, "--", "build"), "");
   assert.equal(fs.existsSync(path.join(tmp, "store", "objects")), false);
   assert.equal(fs.existsSync(path.join(tmp, "store", "manifests")), false);
   put("build/cache", "new local build");
@@ -60,6 +61,7 @@ test("full staged and unstaged state roundtrips through a normal commit on B and
   const a8 = w.capture();
   git("gc", "--prune=now");
   w.checkout("qharness/B", a3, true);
+  assert.equal(git("rev-parse", "--abbrev-ref", "@{-1}"), "A");
   w.restore(w.load(a3.id));
   assert.equal(git("show", ":src"), "index-only");
   assert.equal(w.read(a3, "src"), "worktree-only");
@@ -75,6 +77,64 @@ test("full staged and unstaged state roundtrips through a normal commit on B and
   assert.equal(w.capture().id, a8.id);
   assert.ok(w.changes(a3, a8).includes("only-on-A"));
   assert.throws(() => w.read(a3, "../elsewhere"));
+});
+
+test("upgrade the old year-2000 private records without changing real history or losing old round IDs", t => {
+  const { root, tmp, git, put } = fixture(t);
+  const head = git("rev-parse", "HEAD");
+  const history = git("log", "--all", "--format=%H %at %ct");
+  const reflog = git("reflog", "--format=%gs");
+  put("src", "stage");
+  git("add", "src");
+  const index = git("write-tree");
+  put("src", "disk");
+  const env = { ...process.env, GIT_AUTHOR_NAME: "QHarness", GIT_COMMITTER_NAME: "QHarness",
+    GIT_AUTHOR_EMAIL: "local@qharness.invalid", GIT_COMMITTER_EMAIL: "local@qharness.invalid",
+    GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z" };
+  const legacy = (...args: string[]) => execFileSync("git", ["commit-tree", ...args], { cwd: root, env, encoding: "utf8" }).trim();
+  const staged = legacy(index, "-p", head, "-m", "QHarness index");
+  const old = legacy(index, "-p", head, "-p", staged, "-m", "QHarness round");
+  git("update-ref", "refs/qharness/rounds/" + old, old);
+  git("update-ref", "refs/qharness/rounds/" + head, head);
+  assert.match(git("log", "--all", "--format=%an %as"), /QHarness 2000-01-01/);
+  const ws = new Workspace(root, path.join(tmp, "store"));
+  ws.capture();
+  assert.equal(git("rev-parse", "refs/qharness/rounds/" + head), head, "foreign records are left alone");
+  assert.equal(git("log", "--all", "--format=%H %at %ct"), history);
+  assert.equal(git("reflog", "--format=%gs"), reflog);
+  assert.equal(git("write-tree"), index);
+  assert.equal(fs.readFileSync(path.join(root, "src"), "utf8"), "disk");
+  git("update-ref", "refs/qharness/rounds/" + old, old);
+  new Workspace(root, path.join(tmp, "store")).capture();
+  assert.equal(git("log", "--all", "--format=%H %at %ct"), history, "older clients can republish a migrated round");
+  git("gc", "--prune=now");
+  const reopened = new Workspace(root, path.join(tmp, "store"));
+  const snapshot = reopened.load(old);
+  assert.equal(snapshot.head, head);
+  assert.equal(snapshot.indexTree, index);
+  assert.equal(reopened.read(snapshot, "src"), "stage");
+  put("src", "stage");
+  assert.equal(reopened.capture().id, snapshot.id);
+});
+
+test("garbage collection retains the snapshot's actual base after its last branch is removed", t => {
+  const { workspace, root, tmp, git, put } = fixture(t);
+  git("switch", "-qc", "temporary");
+  put("src", "base unique to temporary branch");
+  git("add", "src");
+  git("commit", "-qm", "temporary base");
+  put("src", "only in the snapshot");
+  const saved = workspace.capture();
+  git("restore", "src");
+  git("switch", "-q", "A");
+  git("branch", "-D", "temporary");
+  git("reflog", "expire", "--expire=now", "--all");
+  git("gc", "--prune=now");
+  const reopened = new Workspace(root, path.join(tmp, "store"));
+  assert.deepEqual(reopened.load(saved.id), saved);
+  assert.equal(git("show", saved.head + ":src"), "base unique to temporary branch");
+  assert.equal(reopened.read(saved, "src"), "only in the snapshot");
+  assert.doesNotMatch(git("log", "--all", "--format=%an"), /QHarness/);
 });
 
 test("a fork with identical files checks for a late IDE edit before accepting the checkout", t => {

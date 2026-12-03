@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { GitFiles } from "./git-files.js";
+import { GitRounds } from "./git-rounds.js";
 import { GitWorktree } from "./git-scope.js";
 import { upgradeLegacySnapshot, validateLegacySnapshot } from "./legacy-snapshots.js";
 import { execFileSync } from "node:child_process";
@@ -52,12 +53,13 @@ function changedLines(oldText: string, newText: string): string {
     ...after.slice(start, after.length - end).map(line => "+" + line),
   ].join("\n");
 }
-// The working tree and the real index are independent trees in a private Git commit.
+// The working tree and the real index are independently reachable in Git.
 export class Workspace {
   readonly root: string;
   readonly storage: string;
   private readonly gitDir: string;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly rounds: GitRounds;
   private readonly work: GitWorktree;
   private readonly blobs: GitFiles;
   private readonly images = new Map<string, Snapshot>();
@@ -76,12 +78,16 @@ export class Workspace {
     if (path.relative(top, this.root) !== "") throw new Error("请选择 Git 工作区根目录: " + top);
     this.gitDir = this.git("rev-parse", "--absolute-git-dir");
     fs.mkdirSync(this.storage, { recursive: true });
+    this.rounds = new GitRounds((args, input) => this.runGit(args, input));
     this.work = new GitWorktree(this.root, this.env, this.storage);
     this.blobs = new GitFiles(this.root, this.env);
   }
   private git(...args: string[]): string {
+    return this.runGit(args);
+  }
+  private runGit(args: string[], input?: string): string {
     return execFileSync("git", ["-c", "core.hooksPath=" + path.join(this.storage, "no-hooks"), ...args], {
-      cwd: this.root, env: this.env, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      cwd: this.root, env: this.env, encoding: "utf8", windowsHide: true, input, stdio: ["pipe", "pipe", "pipe"],
       maxBuffer: 256 * 1024 * 1024,
     }).replace(/[\r\n]+$/, "");
   }
@@ -133,27 +139,15 @@ export class Workspace {
     const key = [head, indexTree, worktree].join("/");
     const cached = this.states.get(key);
     if (cached) return cached;
-    // Deterministic, stash-shaped bookkeeping. The second parent preserves the actual index.
-    // No author configuration, branch update, reflog entry on HEAD, or user stash is required.
-    const env = {
-      ...this.env, GIT_AUTHOR_NAME: "QHarness", GIT_AUTHOR_EMAIL: "local@qharness.invalid",
-      GIT_COMMITTER_NAME: "QHarness", GIT_COMMITTER_EMAIL: "local@qharness.invalid",
-      GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
-    };
-    const commit = (args: string[]) => execFileSync("git", ["-c", "commit.gpgSign=false", "commit-tree", ...args], {
-      cwd: this.root, env, encoding: "utf8", windowsHide: true,
-    }).trim();
-    const staged = commit([indexTree, "-p", head, "-m", "QHarness index"]);
-    const id = commit([worktree, "-p", head, "-p", staged, "-m", "QHarness round"]);
-    this.git("update-ref", "refs/qharness/rounds/" + id, id);
-    const s = { id, head, indexTree, worktree };
+    const s = this.rounds.save(trees);
     this.states.set(key, s);
-    this.images.set(id, s);
+    this.images.set(s.id, s);
     return s;
   }
   inspect(): { blockers: string[] } | { snapshot: Snapshot; ref: string | null } {
     const blockers = this.blockers();
     if (blockers.length) return { blockers };
+    this.rounds.upgrade();
     const { head, ref } = this.headAndBranch();
     const indexTree = this.git("write-tree");
     const worktree = this.work.capture(indexTree);
@@ -178,15 +172,10 @@ export class Workspace {
       this.images.set(id, s);
       return s;
     }
-    // Resolve only a QHarness-owned, reachable ref; do not interpret user input as a revision expression.
-    const ref = "refs/qharness/rounds/" + id;
-    const [round, head, indexTree, worktree] = this.git("rev-parse", ref + "^{commit}", ref + "^1",
-      ref + "^2^{tree}", ref + "^{tree}").split(/\r?\n/);
-    if (round !== id) throw new Error("轮次 Git 引用损坏: " + id);
-    if (![head, indexTree, worktree].every(value => gitOid.test(value))) throw new Error("轮次缺少 Git 对象: " + id);
-    const s = { id, head, indexTree, worktree };
+    const s = this.rounds.load(id);
     this.images.set(id, s);
-    this.states.set([head, indexTree, worktree].join("/"), s);
+    this.images.set(s.id, s);
+    this.states.set([s.head, s.indexTree, s.worktree].join("/"), s);
     return s;
   }
   checkRestorePaths(from: Snapshot, to: Snapshot): void {
@@ -209,7 +198,10 @@ export class Workspace {
     const current = this.refHead(fullRef);
     if (!current && create) this.git("update-ref", fullRef, head, "0".repeat(head.length));
     else if (current !== head) throw new Error("目标分支已经移动或不存在: " + ref);
-    this.git("symbolic-ref", "-m", "qharness: activate " + ref, "HEAD", fullRef);
+    const previous = this.headAndBranch();
+    const next = fullRef.slice("refs/heads/".length);
+    if (previous.ref !== next)
+      this.git("symbolic-ref", "-m", "checkout: moving from " + (previous.ref ?? previous.head) + " to " + next, "HEAD", fullRef);
     if (this.git("rev-parse", "HEAD") !== head) throw new Error("切换期间 Git 分支已变化");
   }
   restore(requested: Snapshot, midpoint?: () => void, expectedWorktree?: Snapshot): Snapshot {

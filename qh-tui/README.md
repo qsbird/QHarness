@@ -32,7 +32,11 @@ Pi 的 `/tree` 和 `/fork` 也会通过 QHarness 恢复对应的轮次。遇到�
 
 Windows 默认在 `%LOCALAPPDATA%\QHarness-TUI\` 保存每个项目的 SQLite 轮次索引和 Pi JSONL 对话。可通过 `QHARNESS_DATA_DIR` 选择项目外的数据目录。新建路径使用 `qharness/<路径ID>` 本地 Git 分支。
 
-代码保存在项目自身的 Git 对象库中。私有引用 `refs/qharness/rounds/<OID>` 指向该轮的工作目录树对应的提交；第一父提交是当时真实的 HEAD，第二父提交保存暂存树。Git 复用相同的文件和树。还原时由 Git 在同一目录检出工作文件，再恢复真实暂存区。临时索引用于捕获未暂存修改和未忽略的新文件，轮次记录不会占用用户的 stash。可以用 `git show <OID>:<路径>` 查看该轮的文件，用 `git show <OID>^2:<路径>` 查看当时的暂存版本。
+通过原生 `/model` 和 `/thinking` 选择的模型与思考等级会保存在 QHarness 数据目录中。同一项目重开时恢复激活位置的配置，从历史轮分叉时继承该位置的配置。首次打开其他项目时采用最近一次手动选择。Pi 继续负责模型目录和凭据。
+
+代码保存在项目自身的 Git 对象库中。`refs/qharness/states/<OID>` 指向一棵树，其中 `worktree` 是工作目录，`index` 是暂存区，`head` 记录真实提交。`refs/qharness/bases/<HEAD>` 在 Git 垃圾回收时保住该提交。可用 `git show <OID>:worktree/<路径>` 和 `git show <OID>:index/<路径>` 分别检查工作版本与暂存版本。
+
+旧版本曾用日期为 2000 年的内部提交保存轮次。新版在首次核对可写工作区时将这些私有引用迁移为树，并以 `refs/qharness/legacy-rounds/<旧OID>` 保留旧 ID 到新树的映射。SQLite 和 Pi 中已有的历史仍可继续使用。
 
 构建目录使用仓库现有的 Git 排除规则，包括各级 `.gitignore`、`.git/info/exclude` 和全局忽略配置。例如，根目录的规则 `/build/` 会让未跟踪的 build 产物一直留在本机，写入这些产物也不会形成新轮次。已被 Git 跟踪的文件仍随轮次还原。Git 管理文件内容和可执行位，检出遵循 `.gitattributes` 与 Git 的换行设置；空目录和 Windows 文件属性不属于 Git 树。如果目标轮次需要写入一个被本地忽略文件占用的位置，QHarness 会报告具体路径并暂停。
 

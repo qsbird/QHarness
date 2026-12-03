@@ -31,6 +31,11 @@ export type PiOptions = Pick<
 };
 type NativeDispatch = (text: string, dispatch: () => Promise<void>, queued: boolean) => Promise<void>;
 type SnapshotReader = (path: string, offset?: number, limit?: number) => string;
+export interface ModelSelection {
+  provider: string;
+  modelId: string;
+  thinking: AgentSession['thinkingLevel'];
+}
 
 /** Keep Pi's model, credentials, coding prompt and AGENTS files. Dynamic extensions can
  * rewrite input or execute live tools during a read-only sync; do not discover/install them. */
@@ -77,6 +82,7 @@ export class PiDriver {
     readonly services: AgentSessionServices,
     private readonly manager: PiSessionManager,
     private readonly rootAnchor: string,
+    readonly previousLeaf: string | null,
     private readonly normalTools: string[],
     private readonly reader: { current?: SnapshotReader },
     private readonly summaryModel?: string
@@ -118,6 +124,9 @@ export class PiDriver {
       const id = manager.appendCustomEntry('qh.root', {});
       root = manager.getEntry(id)!;
     }
+    // On a settings-only branch Pi bootstraps new defaults during session creation.
+    // Keep the preceding leaf so those defaults cannot shadow a saved selection.
+    const previousLeaf = sessionFile ? manager.getLeafId() : null;
     const agentDir = options.agentDir ?? getAgentDir();
     const settings = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
     let loader: ResourceLoader;
@@ -175,6 +184,7 @@ export class PiDriver {
       },
       manager,
       root.id,
+      previousLeaf,
       session.getActiveToolNames(),
       reader,
       options.summaryModel ?? process.env.QHARNESS_SUMMARY_MODEL
@@ -200,22 +210,46 @@ export class PiDriver {
     return this.internalTarget !== undefined;
   }
 
-  /** navigateTree installs messages and tools; Pi otherwise keeps the previous leaf's live model.
-   * Hydrate recorded settings without appending another user selection to the restored branch. */
-  restoreSelection(): void {
-    const branch = this.manager.getBranch();
+  selection(): ModelSelection | undefined {
+    const model = this.session.model;
+    if (model) return { provider: model.provider, modelId: model.id, thinking: this.session.thinkingLevel };
+    return undefined;
+  }
+
+  applySelection(selection: ModelSelection, record = false): boolean {
+    const model = this.session.modelRuntime.getModel(selection.provider, selection.modelId);
+    if (!model) return false;
+    const before = this.selection();
+    this.session.agent.state.model = model;
+    const levels = this.session.getAvailableThinkingLevels();
+    const level = levels.includes(selection.thinking) ? selection.thinking :
+      levels.includes(this.session.thinkingLevel) ? this.session.thinkingLevel : levels[0];
+    if (level) this.session.agent.state.thinkingLevel = level;
+    if (record) {
+      if (before?.provider !== model.provider || before.modelId !== model.id)
+        this.manager.appendModelChange(model.provider, model.id);
+      if (before?.thinking !== this.session.thinkingLevel)
+        this.manager.appendThinkingLevelChange(this.session.thinkingLevel);
+    }
+    return true;
+  }
+
+  /** Restore the chosen position even when the workspace is held for recovery. */
+  restoreSelection(saved?: ModelSelection, anchor?: string | null): void {
+    if (saved && this.applySelection(saved)) return;
+    const branch = this.manager.getBranch(anchor === null ? this.rootAnchor : anchor);
     const choice = branch.findLast((e) => e.type === 'model_change');
     const selected = choice && this.session.modelRuntime.getModel(choice.provider, choice.modelId);
-    // Pi's context projection includes every retained message and tool result.
-    // Only use that fallback when the recorded model cannot be resolved directly.
-    const fallback = selected ? undefined : this.manager.buildSessionContext().model;
-    const model =
-      selected ?? (fallback && this.session.modelRuntime.getModel(fallback.provider, fallback.modelId));
-    if (model) this.session.agent.state.model = model;
-    const levels = this.session.getAvailableThinkingLevels();
-    const thinking = branch.findLast((e) => e.type === 'thinking_level_change')?.thinkingLevel ?? 'off';
-    const level = levels.find((item) => item === thinking);
-    if (level) this.session.agent.state.thinkingLevel = level;
+    const response = !selected && branch.findLast(e => e.type === 'message' && e.message.role === 'assistant');
+    const last = response && response.type === 'message' && response.message.role === 'assistant' ? response.message : undefined;
+    const model = selected ?? (last && this.session.modelRuntime.getModel(last.provider, last.model)) ?? this.session.model;
+    if (!model) return;
+    const settings = this.services.settingsManager;
+    const recorded = branch.findLast(e => e.type === 'thinking_level_change')?.thinkingLevel;
+    this.session.agent.state.model = model;
+    const thinking = this.session.getAvailableThinkingLevels().find(level => level === recorded) ??
+      settings.getModelThinkingLevel(model.provider, model.id) ?? settings.getDefaultThinkingLevel() ?? this.session.thinkingLevel;
+    this.applySelection({ provider: model.provider, modelId: model.id, thinking });
   }
 
   /** Allow state-only entries after a turn, including /model, /thinking and /compact. */

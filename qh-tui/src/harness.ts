@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import type { Server } from 'node:net';
 import { assertOutsideProject, Workspace, type Snapshot } from './workspace.js';
-import { PiDriver, type PiOptions } from './pi.js';
+import { PiDriver, type ModelSelection, type PiOptions } from './pi.js';
 import { extractCandidates, type Candidate } from './merge.js';
 import { Store, acquireProjectLock, type Position, type Branch, type Turn } from './store.js';
 export type { Turn, Position, Branch } from './store.js';
@@ -48,6 +48,7 @@ interface RunJob {
 }
 const key = () => randomUUID();
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const positionKey = (p: Pick<Position, 'pathId' | 'turnId'>) => p.pathId + '/' + p.turnId;
 const canonical = (name: string) => (process.platform === 'win32' ? name.toLowerCase() : name);
 const dbPos = (p: Branch, t: Turn): Position => ({
   pathId: p.id,
@@ -72,6 +73,7 @@ export class Harness {
   private waitingInputs = 0;
   private constructor(
     private db: Store,
+    private preferences: Store,
     private ws: Workspace,
     private pi: PiDriver,
     private lock: Server,
@@ -91,10 +93,12 @@ export class Harness {
     const dir = assertOutsideProject(root, path.join(base, hash));
     const lock = await acquireProjectLock(hash);
     let db: Store | undefined;
+    let preferences: Store | undefined;
     let pi: PiDriver | undefined;
     try {
       fs.mkdirSync(dir, { recursive: true });
       db = new Store(path.join(dir, 'tree.sqlite'));
+      preferences = new Store(path.join(base, 'preferences.sqlite'));
       const ws = new Workspace(root, path.join(dir, 'snapshots'));
       let app: Harness;
       const options = opts.pi?.extensionFactories?.length
@@ -103,11 +107,11 @@ export class Harness {
             extensionFactories: [
               ...opts.pi.extensionFactories,
               (api: import('@earendil-works/pi-coding-agent').ExtensionAPI) => {
-                api.on('model_select', () => {
-                  app?.rememberCursor();
+                api.on('model_select', event => {
+                  if (event.source === 'set' || event.source === 'cycle') app?.rememberSelection();
                 });
                 api.on('thinking_level_select', () => {
-                  app?.rememberCursor();
+                  app?.rememberSelection();
                 });
                 api.on('session_compact', () => {
                   app?.rememberCursor();
@@ -117,18 +121,25 @@ export class Harness {
           }
         : opts.pi;
       pi = await PiDriver.open(root, path.join(dir, 'pi'), db.get<string>('meta', 'piFile'), options);
-      app = new Harness(db, ws, pi, lock, opts);
+      app = new Harness(db, preferences, ws, pi, lock, opts);
       pi.setToolGuard(() => {
         const expected = app.active().ref;
         if (ws.branch() !== expected || app.stopping)
           throw Error('工具已停止：Git 分支与本轮发送目标不一致或本轮已被中止');
       });
       await app.startup();
+      if (app.issue()) {
+        // Navigation and workspace writes must wait for recovery. Model settings
+        // can already be shown for the active position rather than Pi's last leaf.
+        const a = app.active();
+        pi.restoreSelection(app.savedSelection(a), app.openingTail(a) ?? a.anchor);
+      }
       if (opts.watch !== false) app.watch(root);
       return app;
     } catch (e) {
       pi?.dispose();
       db?.close();
+      preferences?.close();
       await new Promise<void>((r) => lock.close(() => r()));
       throw e;
     }
@@ -179,26 +190,45 @@ export class Harness {
     return this.pi.isInternalTarget(id);
   }
 
+  private savedSelection(a: Position) {
+    return this.db.get<ModelSelection>('pi-selections', positionKey(a));
+  }
+  private rememberSelection() {
+    if (this.closed || this.closing || this.pi.navigating || this.value('switch')) return;
+    const choice = this.pi.selection();
+    if (!choice) return;
+    this.preferences.put('settings', 'selection', choice);
+    const a = this.value<Position>('active');
+    if (a) this.db.put('pi-selections', positionKey(a), choice);
+    this.rememberCursor();
+  }
   private rememberCursor() {
-    if (this.running || this.closed || this.pi.navigating || this.value('switch')) return;
+    if (this.running || this.closed || this.pi.navigating || this.issue()) return;
     const a = this.value<Position>('active'),
       tip = this.pi.leaf();
-    if (a && tip && tip !== a.anchor && this.pi.extendsTurn(a.anchor, tip))
-      this.db.put('pi-cursors', a.pathId + '/' + a.turnId, tip);
+    if (a && this.pi.extendsTurn(a.anchor)) {
+      const choice = this.pi.selection();
+      if (choice) this.db.put('pi-selections', positionKey(a), choice);
+      if (tip && tip !== a.anchor) this.db.put('pi-cursors', positionKey(a), tip);
+    }
   }
 
   private async restoreCursor(a: Position, allowCurrent = false) {
-    const tail = this.db.get<string>('pi-cursors', a.pathId + '/' + a.turnId);
+    const tail = this.db.get<string>('pi-cursors', positionKey(a));
     if (allowCurrent && this.pi.extendsTurn(a.anchor)) return;
     await this.pi.navigate(tail && this.pi.extendsTurn(a.anchor, tail) ? tail : a.anchor);
-    this.pi.restoreSelection();
+    this.pi.restoreSelection(this.savedSelection(a));
   }
 
+  private openingTail(a: Position) {
+    const saved = this.db.get<string>('pi-cursors', positionKey(a));
+    return [saved, this.pi.previousLeaf].find(tip => tip && this.pi.extendsTurn(a.anchor, tip));
+  }
   private async restoreOpeningCursor() {
     const a = this.active();
-    const saved = this.db.get<string>('pi-cursors', a.pathId + '/' + a.turnId);
-    if (!saved && this.pi.extendsTurn(a.anchor)) this.pi.restoreSelection();
-    else await this.restoreCursor(a);
+    const tail = this.openingTail(a);
+    if (tail ? tail !== this.pi.leaf() : !this.pi.extendsTurn(a.anchor)) await this.pi.navigate(tail ?? a.anchor);
+    this.pi.restoreSelection(this.savedSelection(a));
   }
 
   private checkNativeWork() {
@@ -353,6 +383,15 @@ export class Harness {
         this.set('active', dbPos(p, root));
       });
       await this.restoreOpeningCursor();
+      const preferred = this.preferences.get<ModelSelection>('settings', 'selection');
+      if (preferred && !this.opts.pi?.model) {
+        const runtime = this.pi.session.modelRuntime;
+        // Native providers can resolve credentials without appearing in Pi's cached provider list.
+        if (runtime.getModel(preferred.provider, preferred.modelId) &&
+            (runtime.hasConfiguredAuth(preferred.provider) || await runtime.checkAuth(preferred.provider).catch(() => undefined)))
+          this.pi.applySelection(preferred, true);
+      }
+      this.rememberCursor();
       return;
     }
     const switched = this.value<SwitchJob>('switch');
@@ -639,7 +678,10 @@ export class Harness {
     this.db.atomic(() => {
       this.db.put('turns', t.id, t);
       this.db.put('paths', p.id, p);
-      this.set('active', dbPos(p, t));
+      const position = dbPos(p, t);
+      this.set('active', position);
+      const selection = this.running ? this.pi.selection() : undefined;
+      if (selection) this.db.put('pi-selections', positionKey(position), selection);
       if (job.draft && received) {
         const d = this.draft(job.draft);
         d.delivered = t.id;
@@ -664,7 +706,7 @@ export class Harness {
       this.clear('hold');
     });
   }
-  private async changeTo(node: Turn, branch: Branch, source: Snapshot) {
+  private async changeTo(node: Turn, branch: Branch, source: Snapshot, origin: Branch) {
     const to = dbPos(branch, node),
       from = this.active();
     if (from.turnId === to.turnId && from.pathId === to.pathId && this.matches(to, source)) return;
@@ -673,7 +715,16 @@ export class Harness {
     const job: SwitchJob = { from, to, branch };
     const target = this.ws.load(to.snapshot);
     this.ws.checkRestorePaths(source, target);
-    this.set('switch', job);
+    this.db.atomic(() => {
+      if (!branch.materialized) {
+        const prior = positionKey({ pathId: origin.id, turnId: node.id });
+        const cursor = this.db.get<string>('pi-cursors', prior);
+        const choice = this.db.get<ModelSelection>('pi-selections', prior);
+        if (cursor) this.db.put('pi-cursors', positionKey(to), cursor);
+        if (choice) this.db.put('pi-selections', positionKey(to), choice);
+      }
+      this.set('switch', job);
+    });
     this.ws.checkout(branch.ref, target, !branch.materialized);
     this.opts.fault?.('after-ref');
     const restored = this.ws.restore(target, this.opts.fault ? () => this.opts.fault!('during-restore') : undefined, source);
@@ -693,7 +744,7 @@ export class Harness {
       !forceFork && !rewriting && branch.tip === target.id ? branch : this.newBranch(target);
     const current = verified ?? this.ws.capture();
     if (!this.matches(this.active(), current)) throw Error('激活之前工作区又有变化，请重新选择');
-    await this.changeTo(target, branchToUse, current);
+    await this.changeTo(target, branchToUse, current, branch);
     return { prefill: rewriting ? selected.text : '' };
   }
   async activate(
@@ -939,6 +990,7 @@ export class Harness {
         this.pi.dispose();
       } finally {
         this.db.close();
+        this.preferences.close();
         await new Promise<void>((r) => this.lock.close(() => r()));
       }
     }
