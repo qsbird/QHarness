@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Editor, ProcessTerminal, TuiAltScreen, stripTerminalSequences } from '@earendil-works/pi-tui';
+import { Editor, ProcessTerminal, TuiAltScreen, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { nativeStopActions, visibleHistory } from '../src/native-ui.js';
 import { Store } from '../src/store.js';
@@ -80,6 +80,68 @@ test('tree returns to the native editor without changing the send target or draf
   assert.equal(app.active().turnId, 'a2');
   await view.key('\x1b');
   assert.deepEqual(exits, [undefined]);
+  assert.deepEqual(calls, []);
+});
+
+test('the cursor, send destination and Chinese question remain readable across the split-pane breakpoint', async () => {
+  const { app, view, paths, calls } = setup();
+  paths[1]!.ref = 'qharness/7eac39bc-94f8-432d-b989-78ded027add3';
+  const [a, b] = app.turns().slice(1);
+  a!.text = '检索原文';
+  b!.text = '比较索引🔍';
+  const preview = app.preview;
+  app.preview = id => ({ ...preview(id), transcript: '正文证据' });
+  await view.key('\x1b[B');
+  for (const width of [48, 80, 87, 88, 110, 150]) {
+    const rows = view.render(width).map(stripTerminalSequences);
+    const screen = rows.join('\n');
+    assert.ok(rows.every(row => visibleWidth(row) <= width), 'terminal width ' + width);
+    assert.match(screen, /发送到\s+A1\b/);
+    assert.match(screen, /正文证据/);
+    const source = rows.find(row => row.includes('◉') && row.includes('检索原文'));
+    const cursor = rows.find(row => row.includes('›') && row.includes('比较索引'));
+    assert.ok(source && cursor && source !== cursor, 'independent markers at width ' + width);
+    assert.doesNotMatch(cursor.slice(0, cursor.indexOf('比较索引')), /qharness\/|7eac39bc/);
+    const first = rows.findIndex(row => /预览\s+B1\b/.test(row));
+    assert.ok(first >= 0, screen);
+    const header = rows[first]!;
+    const column = visibleWidth(header.slice(0, header.indexOf('预览')));
+    if (width >= 88) assert.ok(column > width / 4, 'right-hand preview header at width ' + width);
+    else assert.ok(first > rows.indexOf(cursor), 'stacked preview below the selected row at width ' + width);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(app.active().turnId, 'a2');
+});
+
+test('folds hide descendants without moving the send target and evidence jumps reopen its ancestors', async () => {
+  const { app, view, screen, paths, calls } = setup();
+  const turns = [...app.turns()];
+  const b = { ...turns[2]!, id: 'b3', parent: 'b2', text: '隐藏的来源' };
+  app.turns = () => [...turns, b];
+  paths[1]!.tip = b.id;
+  const preview = app.preview;
+  app.preview = id => id === b.id
+    ? { turn: b, transcript: '来自隐藏轮次的结果', sources: [] }
+    : { ...preview(id), sources: id === 'a2' ? [b.id] : [] };
+
+  await view.key('\x1b[H');
+  await view.key(' ');
+  assert.match(screen(), /发送到\s+A1\b/);
+  assert.doesNotMatch(screen(), /question-a2|隐藏的来源/);
+  await view.key(' ');
+  assert.match(screen(), /隐藏的来源/);
+
+  await view.key('\x1b[B');
+  await view.key('\x1b[B');
+  await view.key(' ');
+  assert.doesNotMatch(screen(), /隐藏的来源/);
+  await view.key('\x1b[A');
+  await view.key('e');
+  await view.key('\r');
+  assert.match(screen(), /预览\s+B2\b/);
+  assert.match(screen(), /来自隐藏轮次的结果/);
+  assert.match(screen(), /发送到\s+A1\b/);
+  assert.equal(app.active().turnId, 'a2');
   assert.deepEqual(calls, []);
 });
 

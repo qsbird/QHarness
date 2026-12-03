@@ -141,8 +141,8 @@ test('Pi editor selects a model, previews A3 via /qh, then reads A8 with one use
       .findIndex((t) => t.text === 'A-question-3');
     assert.ok(preceding > 0);
     for (let n = 0; n < preceding; n++) terminal.key('\x1b[A');
-    const a3 = app.turns().find((t) => t.text === 'A-question-3')!;
-    await terminal.until(() => terminal.output.includes('预览 ' + a3.id), 'A3 preview did not receive focus');
+    await terminal.until(() => /预览\s+A3\b/.test(terminal.output), 'A3 preview did not receive focus');
+    assert.match(terminal.output, /发送到\s+A8\b/);
     terminal.key('\x1b');
     await delay(80);
     assert.deepEqual(app.active(), a8);

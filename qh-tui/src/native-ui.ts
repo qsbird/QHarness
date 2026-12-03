@@ -193,7 +193,7 @@ export function createNativeUI() {
       draft = ctx.ui.getEditorText();
     const result = await ctx.ui
       .custom<{ prefill: string } | undefined>(
-        (tui, _theme, keys, done) => {
+        (tui, theme, keys, done) => {
           // The extension editor uses pi-tui directly. Share the native runtime's
           // configured shortcuts and negotiated input protocol on every opening.
           setKeybindings(keys);
@@ -203,7 +203,8 @@ export function createNativeUI() {
             new Editor(tui, editorTheme),
             () => tui.terminal.rows,
             () => tui.requestRender(),
-            done
+            done,
+            theme
           );
           return view;
         },
