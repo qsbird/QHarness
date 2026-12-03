@@ -144,8 +144,7 @@ export class Workbench implements Component {
     private rows: () => number,
     private repaint: () => void,
     private close: (result?: { prefill: string }) => void,
-    private theme?: Pick<Theme, 'fg' | 'bg' | 'bold'>,
-    private onReturnTab?: () => void
+    private theme?: Pick<Theme, 'fg' | 'bg' | 'bold'>
   ) {
     this.editor.disableSubmit = true;
     this.enterTree();
@@ -481,10 +480,7 @@ export class Workbench implements Component {
   private async treeKey(data: string) {
     if (this.working) return;
     if (matchesKey(data, 'tab')) {
-      if (!isKeyRepeat(data)) {
-        this.onReturnTab?.();
-        this.close();
-      }
+      if (!isKeyRepeat(data)) this.close();
       return;
     }
     if (data === 'q') {

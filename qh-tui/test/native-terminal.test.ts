@@ -52,7 +52,7 @@ class RecordingTerminal implements Terminal {
   }
 }
 
-test('Pi editor selects a model, previews A3 via /qh, then reads A8 with one user dispatch', async () => {
+test('Pi editor opens the tree with Tab or either command, preserves its draft and sends once to A8', async () => {
   const parent = realpathSync(tmpdir());
   const home = mkdtempSync(path.join(parent, 'qh-ui-'));
   const root = path.join(home, 'repo');
@@ -127,11 +127,21 @@ test('Pi editor selects a model, previews A3 via /qh, then reads A8 with one use
     terminal.submit('/model qh-fixture/second');
     await terminal.until(() => app!.nativeSession.model?.id === 'second', 'Native /model failed');
     const beforePreview = app.turns().length;
+    terminal.output = '';
+    terminal.key('\t');
+    await terminal.until(() => terminal.output.includes('轮次树'), 'A single Tab in the empty editor did not open the tree');
+    terminal.key('\t');
+    await delay(80);
+    terminal.output = '';
+    terminal.submit('/gh');
+    await terminal.until(() => terminal.output.includes('轮次树'), '/gh did not open the tree');
+    terminal.key('\t');
+    await delay(80);
+    terminal.output = '';
     terminal.key('/');
     terminal.key('q');
     terminal.key('h');
     await terminal.until(() => terminal.output.includes('回看轮次'), 'Missing /qh in Pi autocomplete');
-    terminal.key('\t');
     terminal.key('\r');
     await terminal.until(() => terminal.output.includes('轮次树'), '/qh command did not open tree');
     const preceding = app
@@ -167,22 +177,17 @@ test('Pi editor selects a model, previews A3 via /qh, then reads A8 with one use
     await delay(80);
     terminal.output = '';
     terminal.key('\t');
-    await delay(475);
-    terminal.key('\t');
-    await delay(30);
-    terminal.key('\t');
-    await terminal.until(() => terminal.output.includes('轮次树'), 'Repeated raw Tab did not open tree');
-    terminal.key('\t'); // Same physical hold must not close the new overlay.
+    await terminal.until(() => terminal.output.includes('轮次树'), 'A single Tab with a draft did not open the tree');
     terminal.output = '';
     terminal.key('\x1b[A');
-    await terminal.until(() => /预览\s+A7\b/.test(terminal.output), 'Held Tab bounced back into chat');
+    await terminal.until(() => /预览\s+A7\b/.test(terminal.output), 'Tree did not receive the preview key');
     terminal.key('\t');
     await delay(80);
     assert.deepEqual(app.active(), a8);
     terminal.kittyProtocolActive = true;
     terminal.output = '';
     terminal.key('\x1b[9;1:1u');
-    await terminal.until(() => terminal.output.includes('轮次树'), 'Held key-down did not open tree');
+    await terminal.until(() => terminal.output.includes('轮次树'), 'Tab key-down did not open tree');
     terminal.key('\x1b[9;1:2u');
     terminal.key('\x1b[9;1:3u');
     terminal.key('\x1b[9;1:1u');

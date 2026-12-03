@@ -6,11 +6,10 @@ import type {
   InteractiveModeOptions,
   SessionEntry,
 } from '@earendil-works/pi-coding-agent';
-import { Editor, setKeybindings, setKittyProtocolActive } from '@earendil-works/pi-tui';
+import { Editor, isKeyRelease, isKeyRepeat, matchesKey, setKeybindings, setKittyProtocolActive } from '@earendil-works/pi-tui';
 import type { Harness } from './harness.js';
 import { registerNativeNavigation } from './native-navigation.js';
 import { destinationLine, editorTheme, Workbench } from './tui.js';
-import { TabGesture } from './tab-gesture.js';
 
 type Location = { pathId: string; turnId: string };
 const key = (pos: Location) => pos.pathId + '/' + pos.turnId;
@@ -148,7 +147,7 @@ class ManagedRuntime extends AgentSessionRuntime {
   }
 }
 
-/** Register before constructing AgentSession so Pi includes /qh in its native autocomplete. */
+/** Register before constructing AgentSession so Pi lists the tree commands in its slash menu. */
 export function createNativeUI() {
   let app: Harness | undefined, runtime: ManagedRuntime | undefined, ui: ExtensionContext['ui'] | undefined;
   let disconnect: (() => void) | undefined, view: Workbench | undefined;
@@ -157,8 +156,6 @@ export function createNativeUI() {
     widgetKey = '';
   let refreshing = false;
   const drafts = new Map<string, string>();
-  const tab = new TabGesture();
-  let offInput: (() => void) | undefined;
 
   function updateWidget() {
     if (!app || !ui) return;
@@ -190,10 +187,10 @@ export function createNativeUI() {
     }
     updateWidget();
   }
-  async function tree(ctx: ExtensionContext, originalDraft?: string) {
+  async function tree(ctx: ExtensionContext) {
     if (!app || view || !ctx.hasUI) return;
     const previous = app.active(),
-      draft = originalDraft ?? ctx.ui.getEditorText();
+      draft = ctx.ui.getEditorText();
     const result = await ctx.ui
       .custom<{ prefill: string } | undefined>(
         (tui, theme, keys, done) => {
@@ -207,8 +204,7 @@ export function createNativeUI() {
             () => tui.terminal.rows,
             () => tui.requestRender(),
             done,
-            theme,
-            () => tab.returning()
+            theme
           );
           return view;
         },
@@ -227,30 +223,26 @@ export function createNativeUI() {
     pi.on('session_start', (_event, ctx) => {
       if (!app || !ctx.hasUI) return;
       ui = ctx.ui;
-      offInput?.();
-      tab.reset();
       ctx.ui.setEditorComponent((tui, theme, keys) => {
         const editor = new CustomEditor(tui, theme, keys, { embedWorkingStatus: true });
-        const chat = {
-          focused: () => editor.focused && !view,
-          draft: () => editor.getExpandedText(),
-          complete: () => { editor.handleInput('\t'); tui.requestRender(); },
-          open: (draft: string) => {
-            void tree(ctx, draft).catch(error => ctx.ui.notify(String(error), 'error'));
-          },
+        const nativeInput = editor.handleInput.bind(editor);
+        editor.handleInput = data => {
+          if (!matchesKey(data, 'tab')) return nativeInput(data);
+          if (!isKeyRepeat(data) && !isKeyRelease(data)) {
+            void tree(ctx).catch(error => ctx.ui.notify(String(error), 'error'));
+          }
         };
-        offInput = ctx.ui.onTerminalInput(data =>
-          tab.input(data, tui.terminal.kittyProtocolActive, chat) ? { consume: true } : undefined
-        );
         return editor;
       });
       widgetKey = '';
       updateWidget();
     });
-    pi.registerCommand('qh', {
-      description: '回看轮次、分叉、比较与恢复代码',
-      handler: (_args, ctx) => tree(ctx),
-    });
+    for (const name of ['gh', 'qh']) {
+      pi.registerCommand(name, {
+        description: '回看轮次、分叉、比较与恢复代码',
+        handler: (_args, ctx) => tree(ctx),
+      });
+    }
     pi.registerShortcut('f6', { description: '打开 QHarness 轮次树并保留草稿', handler: ctx => tree(ctx) });
     registerNativeNavigation(pi, () => app, restored);
   };
@@ -284,9 +276,6 @@ export function createNativeUI() {
       }
     });
     disconnect = () => {
-      offInput?.();
-      offInput = undefined;
-      tab.reset();
       off();
       detach();
       if (pending) clearImmediate(pending);

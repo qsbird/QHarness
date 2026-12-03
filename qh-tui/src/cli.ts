@@ -5,7 +5,7 @@ import { writeSync } from 'node:fs';
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--help') || args.includes('-h')) {
-    console.log('用法: qh-tui <Git 项目目录>\n/qh 打开轮次树。F6 带着草稿打开树。Tab 使用 Pi 原生补全。');
+    console.log('用法: qh-tui <Git 项目目录>\nTab 在聊天与轮次树之间切换。/gh、/qh 或 F6 也可打开轮次树。');
     return;
   }
   if (args.length !== 1) throw new Error('用法: qh-tui <Git 项目目录>');
