@@ -76,7 +76,8 @@ function setup() {
 test('tree returns to the native editor without changing the send target or draft', async () => {
   const { view, screen, exits, calls, app } = setup();
   await view.key('\x1b[B');
-  assert.match(screen(), /evidence-b2/);
+  assert.match(screen(), /answer-b2/);
+  assert.doesNotMatch(screen(), /evidence-b2/);
   assert.equal(app.active().turnId, 'a2');
   await view.key('\x1b');
   assert.deepEqual(exits, [undefined]);
@@ -89,8 +90,7 @@ test('the cursor, send destination and Chinese question remain readable across t
   const [a, b] = app.turns().slice(1);
   a!.text = '检索原文';
   b!.text = '比较索引🔍';
-  const preview = app.preview;
-  app.preview = id => ({ ...preview(id), transcript: '正文证据' });
+  b!.answer = '正文证据';
   await view.key('\x1b[B');
   for (const width of [48, 80, 87, 88, 110, 150]) {
     const rows = view.render(width).map(stripTerminalSequences);
@@ -116,7 +116,7 @@ test('the cursor, send destination and Chinese question remain readable across t
 test('folds hide descendants without moving the send target and evidence jumps reopen its ancestors', async () => {
   const { app, view, screen, paths, calls } = setup();
   const turns = [...app.turns()];
-  const b = { ...turns[2]!, id: 'b3', parent: 'b2', text: '隐藏的来源' };
+  const b = { ...turns[2]!, id: 'b3', parent: 'b2', text: '隐藏的来源', answer: '来自隐藏轮次的结果' };
   app.turns = () => [...turns, b];
   paths[1]!.tip = b.id;
   const preview = app.preview;
@@ -150,7 +150,7 @@ test('browsing reuses the tree until a project change and keeps linear history r
   const turns = [...app.turns()];
   const paths = [...app.paths()];
   const append = (id: string) => {
-    turns.push({ ...turns[1]!, id, parent: paths[0]!.tip, text: 'question-' + id });
+    turns.push({ ...turns[1]!, id, parent: paths[0]!.tip, text: 'question-' + id, answer: 'answer-' + id });
     paths[0] = { ...paths[0]!, tip: id };
   };
   for (let i = 3; i <= 200; i++) append('a' + i);
@@ -170,14 +170,14 @@ test('browsing reuses the tree until a project change and keeps linear history r
   await view.key('\x1b[A');
   const tip = screen();
   assert.match(tip, /question-a200/);
-  assert.match(tip, /evidence-a200/);
+  assert.match(tip, /answer-a200/);
   view.invalidate(); // A terminal resize does not change the stored history.
   screen();
   assert.deepEqual([turnReads, pathReads], [1, 1]);
   append('a201');
   view.change();
   await view.key('\x1b[B');
-  assert.match(screen(), /evidence-a201/);
+  assert.match(screen(), /answer-a201/);
   assert.deepEqual([turnReads, pathReads], [2, 2]);
   assert.equal(app.active().turnId, 'a2');
 });
@@ -211,6 +211,8 @@ test('Review shows actual final text and requires a choice when target advances'
   await view.key('\x1b');
   await view.key('e');
   await view.key('\r');
+  assert.match(screen(), /answer-b2/);
+  await view.key('t');
   assert.match(screen(), /evidence-b2/);
   assert.deepEqual(calls, []);
   await view.key('\x1b');
@@ -226,22 +228,54 @@ test('Review shows actual final text and requires a choice when target advances'
   assert.deepEqual(calls, ['draft|我的原文\n第二行|x|latest']);
 });
 
-test('narrow display keeps discoverable key help and preview text scrollable', async () => {
+test('narrow display pages the answer to its end and back without moving either position', async () => {
   const { view, app } = setup();
-  const original = app.preview;
-  app.preview = (id) => ({
-    ...original(id),
-    transcript: Array.from({ length: 45 }, (_, i) => 'evidence-line-' + i).join('\n'),
-  });
+  app.turns()[1]!.answer = Array.from({ length: 45 }, (_, i) => 'answer-line-' + i).join('\n');
   const narrow = () => stripTerminalSequences(view.render(22).join('\n'));
   assert.match(narrow(), /F1 键位/);
-  assert.match(narrow(), /evidence-line-0/);
+  assert.match(narrow(), /answer-line-0/);
   await view.key('\x1b[6~');
-  assert.doesNotMatch(narrow(), /evidence-line-0/);
+  assert.doesNotMatch(narrow(), /answer-line-0/);
+  for (let n = 0; n < 10; n++) { await view.key(']'); narrow(); }
+  assert.match(narrow(), /answer-line-44/);
+  for (let n = 0; n < 10; n++) { await view.key('['); narrow(); }
+  assert.match(narrow(), /answer-line-0/);
+  assert.equal(app.active().turnId, 'a2');
   await view.key('\x1bOP');
   assert.match(narrow(), /←→ 平移/);
   await view.key('\x1b');
   assert.match(narrow(), /轮次树/);
+});
+
+test('wheel over the preview scrolls wrapped answer lines independently of the tree', () => {
+  const { view, app, screen } = setup();
+  app.turns()[1]!.answer = Array.from({ length: 80 }, (_, i) => 'body-' + i).join('\n');
+  assert.match(screen(), /body-0\b/);
+  const wheel = { type: 'wheel', button: 'none', x: 80, y: 5, screenX: 80, screenY: 5,
+    width: 110, height: 20, shift: false, alt: false, ctrl: false, wheelDelta: 10 } as const;
+  assert.equal(view.handleMouse({ ...wheel, x: 3 }), undefined);
+  assert.ok(view.handleMouse(wheel)?.handled);
+  assert.doesNotMatch(screen(), /body-0\b/);
+  view.handleMouse({ ...wheel, wheelDelta: -10 });
+  assert.match(screen(), /body-0\b/);
+  assert.equal(app.active().turnId, 'a2');
+});
+
+test('a long question and tool transcript cannot displace the final answer on the first page', async () => {
+  const { view, app, screen } = setup();
+  app.turns()[1]!.text = '背景材料\n'.repeat(150);
+  let reads = 0;
+  const preview = app.preview;
+  app.preview = id => { reads++; return preview(id); };
+  assert.match(screen(), /answer-a2/);
+  assert.equal(reads, 0);
+  await view.key('t');
+  assert.match(screen(), /evidence-a2/);
+  assert.equal(reads, 1);
+  await view.key('\x1b[B');
+  assert.match(screen(), /answer-b2/);
+  assert.equal(reads, 1);
+  assert.equal(app.active().turnId, 'a2');
 });
 
 test('the native destination widget counts only visible turns along the receiving lineage', (t) => {

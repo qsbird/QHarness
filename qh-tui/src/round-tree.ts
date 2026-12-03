@@ -5,6 +5,8 @@ export interface RoundRow {
   pathId: string;
   round: number;
   prefix: string;
+  /** Vertical rails between the preceding visible row and this node. */
+  connector: string;
   alias: boolean;
   fork: boolean;
   hasChildren: boolean;
@@ -52,22 +54,12 @@ export function layoutRounds(
     const hasChildren = next.length + aliases.length > 0;
     const extendsBelow = hasChildren && !folded.has(turn.id);
     const round = parentRound + (turn.kind === 'root' || turn.kind === 'sync' ? 0 : 1);
-    let prefix: string;
-    let childRails = rails;
-    switch (connection) {
-      case 'root':
-        prefix = extendsBelow ? '╭─' : '╶─';
-        break;
-      case 'spine':
-        prefix = rails + (extendsBelow ? '├─' : '╰─');
-        break;
-      default: {
-        const laterSibling = connection === 'sibling';
-        prefix = rails + (laterSibling ? '├─' : '╰─') + (extendsBelow ? '┬─' : '──');
-        childRails += laterSibling ? '│ ' : '  ';
-      }
-    }
-    rows.push({ turn, round, prefix, pathId: turn.pathId, alias: false, fork, hasChildren });
+    // A single child sits directly below its parent. Only siblings get an elbow.
+    const sibling = connection === 'sibling';
+    const prefix = rails + (sibling ? '├─' : connection === 'lastSibling' ? '╰─' : '');
+    const childRails = rails + (sibling ? '│ ' : connection === 'lastSibling' ? '  ' : '');
+    const connector = connection === 'root' ? '' : rails + '│';
+    rows.push({ turn, round, prefix, connector, pathId: turn.pathId, alias: false, fork, hasChildren });
     if (!extendsBelow) continue;
 
     // Empty forks share the parent's actual turn and round. Keep them before
@@ -75,7 +67,7 @@ export function layoutRounds(
     for (const [index, pathId] of aliases.entries()) {
       const last = index === aliases.length - 1 && next.length === 0;
       rows.push({
-        turn, round, prefix: childRails + (last ? '╰───' : '├───'), pathId,
+        turn, round, prefix: childRails + (last ? '╰─' : '├─'), connector: childRails + '│', pathId,
         alias: true, fork: false, hasChildren: false,
       });
     }

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
+import { fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall } from '@earendil-works/pi-ai';
 import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
 import type { Terminal } from '@earendil-works/pi-tui';
 import { Harness } from '../src/harness.js';
@@ -166,7 +166,9 @@ test('Pi editor opens the tree with Tab or either command, preserves its draft a
       },
       (ctx, _options, _state, model) => {
         calls.push({ model: model.id, last: JSON.stringify(ctx.messages.at(-1)) });
-        return fauxAssistantMessage('read finished');
+        return fauxAssistantMessage([fauxThinking('private reasoning'), {
+          type: 'text', text: Array.from({ length: 60 }, (_, i) => 'FINAL-' + String(i).padStart(2, '0')).join('\n'),
+        }]);
       },
     ]);
     terminal.output = '';
@@ -206,6 +208,23 @@ test('Pi editor opens the tree with Tab or either command, preserves its draft a
     );
     assert.match(calls[0].last, /read current file/);
     assert.match(calls[1].last, /A8-FILES/);
+    assert.ok(turn.answer.startsWith('FINAL-00'));
+    assert.doesNotMatch(turn.answer, /private reasoning|A8-FILES/);
+    await delay(80);
+    terminal.output = '';
+    terminal.key('\t');
+    await terminal.until(() => terminal.output.includes('预览') && terminal.output.includes('FINAL-00'), 'Missing final answer in preview');
+    terminal.output = '';
+    terminal.key('\x1b[6~');
+    await terminal.until(() => terminal.output.includes('FINAL-40'), 'Page Down did not page the native tree preview');
+    terminal.output = '';
+    terminal.key('\x1b[5~');
+    await terminal.until(() => terminal.output.includes('FINAL-00'), 'Page Up did not return to the first answer line');
+    terminal.key('t');
+    await terminal.until(() => terminal.output.includes('[read] A8-FILES'), 'Tool evidence missing from the execution record');
+    assert.equal(app.active().turnId, turn.id);
+    terminal.key('\t');
+    await delay(80);
     provider.setResponses([fauxAssistantMessage(hidden)]);
     writeFileSync(filename, 'manual edit');
     await app.syncWorkspace();

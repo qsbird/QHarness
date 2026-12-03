@@ -10,6 +10,7 @@ import {
   wrapTextWithAnsi,
   type Component,
   type EditorTheme,
+  type TuiMouseEvent,
 } from '@earendil-works/pi-tui';
 import type { Candidate } from './merge.js';
 import type { Turn } from './store.js';
@@ -96,6 +97,7 @@ interface RowFrame {
   width: number;
   column: number;
   line: string;
+  connector: string;
 }
 
 type Screen = 'tree' | 'review' | 'compare' | 'prompt' | 'candidate' | 'sources' | 'drafts';
@@ -110,6 +112,9 @@ export class Workbench implements Component {
   private pathHint = '';
   private source?: { id: string; pathId: string; label: string };
   private detailOffset = 0;
+  private showTrace = false;
+  private previewPane?: { x: number; y: number; height: number };
+  private answerBody?: { turn: Node; text: string };
   private treeColumn = 0;
   private help = false;
   private helpOffset = 0;
@@ -135,7 +140,7 @@ export class Workbench implements Component {
   };
   private rowIndex = 0;
   private rowFrames = new Map<TreeRow, RowFrame>();
-  private details?: { text: string; width: number; rich: boolean; next: number; lines: string[] };
+  private details?: { text: string; width: number; next: number; lines: string[] };
   private readonly transcriptCache = new Map<string, string>();
 
   constructor(
@@ -151,6 +156,7 @@ export class Workbench implements Component {
   }
   invalidate() {
     this.details = undefined;
+    this.answerBody = undefined;
     this.rowFrames.clear();
     this.editor.invalidate();
   }
@@ -200,6 +206,7 @@ export class Workbench implements Component {
     this.highlighted = row.turn.id;
     this.pathHint = row.pathId;
     this.detailOffset = 0;
+    this.showTrace = false;
   }
   private evidence(id: string) {
     let body = this.transcriptCache.get(id);
@@ -210,6 +217,18 @@ export class Workbench implements Component {
       this.transcriptCache.set(id, body);
     }
     return body;
+  }
+  private answerText(turn: Node) {
+    if (this.answerBody?.turn === turn) return this.answerBody.text;
+    let text = clean(turn.text);
+    if (turn.kind !== 'root') {
+      const label = turn.kind === 'aborted' ? '中止记录' : turn.kind === 'sync' ? '同步结果' : '回答';
+      const question = turn.kind === 'sync' ? '工作区变更' : '提问';
+      text = [this.ink('accent', label), clean(turn.answer ?? '') || '本轮没有回答正文', '',
+        this.ink('muted', question), text].join('\n');
+    }
+    this.answerBody = { turn, text };
+    return text;
   }
   private async action(fn: () => Promise<void>) {
     this.working++;
@@ -366,6 +385,14 @@ export class Workbench implements Component {
       this.repaint();
     });
   }
+  handleMouse(event: TuiMouseEvent) {
+    const pane = this.previewPane;
+    if (event.type !== 'wheel' || !event.wheelDelta || this.screen !== 'tree' || this.help || this.dialog ||
+        !pane || event.x < pane.x || event.y < pane.y || event.y >= pane.y + pane.height) return;
+    this.detailOffset = Math.max(0, this.detailOffset + event.wheelDelta);
+    this.repaint();
+    return { handled: true };
+  }
   async key(data: string) {
     try {
       if (!['prompt', 'candidate'].includes(this.screen) && /^[A-Z]$/.test(data)) data = data.toLowerCase();
@@ -458,6 +485,7 @@ export class Workbench implements Component {
           this.screen = 'tree';
           this.viewingEvidence = true;
           this.detailOffset = 0;
+          this.showTrace = false;
         }
       } else if (this.screen === 'drafts') {
         if (matchesKey(data, 'escape')) {
@@ -479,6 +507,17 @@ export class Workbench implements Component {
   }
   private async treeKey(data: string) {
     if (this.working) return;
+    if (matchesKey(data, 'pageUp') || matchesKey(data, 'pageDown') || data === '[' || data === ']') {
+      const step = Math.max(1, (this.previewPane?.height ?? 2) - 1);
+      const up = data === '[' || matchesKey(data, 'pageUp');
+      this.detailOffset = Math.max(0, this.detailOffset + (up ? -step : step));
+      return;
+    }
+    if (data === 't') {
+      this.showTrace = !this.showTrace;
+      this.detailOffset = 0;
+      return;
+    }
     if (matchesKey(data, 'tab')) {
       if (!isKeyRepeat(data)) this.close();
       return;
@@ -526,25 +565,16 @@ export class Workbench implements Component {
         pathId: row.pathId,
       });
     }
-    this.scrollDetails(data);
   }
-  private clipDetails(text: string, width: number, height: number, rich = false) {
-    if (!this.details || this.details.text !== text || this.details.width !== width || this.details.rich !== rich)
-      this.details = { text, width, rich, next: 0, lines: [] };
+  private clipDetails(text: string, width: number, height: number) {
+    if (!this.details || this.details.text !== text || this.details.width !== width)
+      this.details = { text, width, next: 0, lines: [] };
     const page = this.details;
     // Tool transcripts can contain thousands of lines. Wrap further lines as the user scrolls.
     while (page.lines.length < this.detailOffset + height && page.next <= text.length) {
       const newline = text.indexOf('\n', page.next);
       const end = newline < 0 ? text.length : newline;
-      let body = text.slice(page.next, end);
-      const tag = rich && /^\[(user|assistant)\] (.*)$/u.exec(body);
-      if (tag) {
-        const role = tag[1]!;
-        const heading = role === 'user' ? '提问' : '回答';
-        if (page.lines.length) page.lines.push('');
-        page.lines.push(this.ink(role === 'assistant' ? 'accent' : 'muted', heading));
-        body = tag[2]!;
-      }
+      const body = text.slice(page.next, end);
       for (const line of wrapTextWithAnsi(body, width)) page.lines.push(line);
       page.next = end + 1;
     }
@@ -572,10 +602,10 @@ export class Workbench implements Component {
     const fold = row?.hasChildren ? (this.folded.has(row.turn.id) ? '空格 展开' : '空格 折叠') : '';
     const rewrite = row && (row.turn.kind === 'chat' || row.turn.kind === 'merge') ? 'R 改写' : '';
     const groups = [
-      ['↑↓ 预览', fold, 'Enter 继续', 'F 分叉', rewrite, this.source ? 'M 选目标' : 'M 合入', 'Tab 返回', 'F1 键位'],
-      ['↑↓ 预览', 'Enter 继续', 'F 分叉', 'Tab 返回', 'F1 键位'],
-      ['F1 键位', '↑↓ 预览', 'Tab 返回'],
-      ['F1 键位', '↑↓ 预览'],
+      ['↑↓ 选轮次', 'PgUp/PgDn 翻页', this.showTrace ? 'T 正文' : 'T 执行记录', fold, 'Enter 继续', 'F 分叉', rewrite, this.source ? 'M 选目标' : 'M 合入', 'Tab 返回', 'F1 键位'],
+      ['↑↓ 选轮次', 'PgUp/PgDn 翻页', this.showTrace ? 'T 正文' : 'T 记录', 'Tab 返回', 'F1 键位'],
+      ['↑↓ 选轮次', '[/] 翻页', 'F1 键位'],
+      ['[/] 翻页', 'F1 键位'],
       ['F1 键位'],
     ];
     for (const group of groups) {
@@ -607,7 +637,7 @@ export class Workbench implements Component {
     const body = this.ink('borderMuted', r.prefix) + this.ink(color, glyph) + ' ' +
       this.ink(live ? 'success' : 'accent', label) + '  ' + this.ink('muted', status) +
       (selected ? bold(title) : title);
-    return { selected, live, source, body, width: -1, column: 0, line: '' };
+    return { selected, live, source, body, connector: r.connector, width: -1, column: 0, line: '' };
   }
   private treeBody(width: number, height: number) {
     const { rows, paths } = this.treeData();
@@ -622,7 +652,8 @@ export class Workbench implements Component {
     // Adjacent previews share most of their viewport. Reuse those formatted cells
     // and retain only the rows currently on screen.
     const nextFrames = new Map<TreeRow, RowFrame>();
-    const window = windowOf(rows, i, listHeight, (r, idx) => {
+    const nodeCount = Math.max(1, Math.ceil(listHeight / 2));
+    const window = windowOf(rows, i, nodeCount, (r, idx) => {
       const live = active.turnId === r.turn.id && active.pathId === r.pathId;
       const frame = this.rowFrame(r, idx === i, live);
       nextFrames.set(r, frame);
@@ -632,7 +663,7 @@ export class Workbench implements Component {
     const contentWidth = Math.max(1, treeWidth - 2);
     if (this.treeColumn > 0)
       this.treeColumn = Math.min(this.treeColumn, Math.max(0, ...window.map(r => visibleWidth(r.body) - contentWidth)));
-    const list = window.map(frame => {
+    const nodeLine = (frame: RowFrame) => {
       if (frame.width === treeWidth && frame.column === this.treeColumn) return frame.line;
       const text = this.treeColumn ? sliceByColumn(frame.body, this.treeColumn, contentWidth) : truncateToWidth(frame.body, contentWidth);
       const cursor = frame.selected ? this.ink('accent', '› ') : '  ';
@@ -641,20 +672,32 @@ export class Workbench implements Component {
       frame.width = treeWidth;
       frame.column = this.treeColumn;
       return frame.line;
-    });
+    };
+    const list: string[] = [];
+    for (const frame of window) {
+      if (list.length) {
+        const rails = sliceByColumn(frame.connector, this.treeColumn, contentWidth);
+        list.push(truncateToWidth('  ' + this.ink('borderMuted', rails), treeWidth, '', true));
+      }
+      list.push(nodeLine(frame));
+    }
     const detailHeight = split ? paneHeight : Math.max(1, paneHeight - list.length - 1);
     const meta = paths.get(current.pathId);
-    const caption = bold('预览 ' + this.roundLabel(current)) + this.ink('muted', ' · ' + (current.alias ? '分叉起点' : kinds[current.turn.kind]));
+    this.previewPane = { x: split ? treeWidth + 3 : 0, y: split ? 2 : list.length + 3, height: detailHeight };
+    const preview = this.showTrace ? this.evidence(current.turn.id) || '本轮没有执行记录' : this.answerText(current.turn);
+    const visible = detailHeight > 1 ? this.clipDetails(preview, previewWidth, detailHeight - 1) : [];
+    const more = visible.length > 0 && this.details && (this.details.next <= preview.length ||
+      this.detailOffset + visible.length < this.details.lines.length);
+    const range = visible.length && (this.detailOffset || more)
+      ? ' · ' + (this.detailOffset ? '↑ ' : '') + (this.detailOffset + 1) + '–' +
+        (this.detailOffset + visible.length) + (more ? ' ↓' : ' 行') : '';
+    const caption = bold('预览 ' + this.roundLabel(current)) + this.ink('muted', ' · ' +
+      (this.showTrace ? '执行记录' : current.alias ? '分叉起点' : kinds[current.turn.kind]) + range);
     const ref = meta?.ref ?? '';
     const git = ref.replace(/^(qharness\/[0-9a-f]{8})[0-9a-f-]{20,}$/i, '$1…');
     const captionWithRef = git && detailHeight >= 3 && visibleWidth(caption) + visibleWidth(git) + 3 <= previewWidth
       ? caption + this.ink('muted', ' · ' + git) : caption;
-    const detail = [captionWithRef];
-    if (detailHeight > 1) {
-      const preview = this.evidence(current.turn.id) || clean(current.turn.answer
-        ? '[user] ' + current.turn.text + '\n[assistant] ' + current.turn.answer : current.turn.text);
-      detail.push(...this.clipDetails(preview, previewWidth, detailHeight - 1, true));
-    }
+    const detail = [captionWithRef, ...visible];
     const rule = (n: number) => '─'.repeat(n);
     if (!split) return [this.ink('borderMuted', rule(width)), ...list, this.ink('borderMuted', rule(width)), ...detail];
     const divider = this.ink('borderMuted', ' │ ');
@@ -757,7 +800,7 @@ export class Workbench implements Component {
     };
     const title = this.screen === 'tree' ? this.treeHeading(width) : bold('QHarness  /  ' + titles[this.screen]);
     const hints: Record<Screen, string> = {
-      tree: '↑↓ 预览 · 空格 折叠/展开 · Enter 继续 · F 分叉 · R 改写 · M 来源/目标 · E 来源 · D 草稿 · Tab 返回对话 · Esc 返回 · ←→ 平移 · PgUp/PgDn 预览正文 · Q 关闭轮次树',
+      tree: '↑↓ 选轮次 · PgUp/PgDn 或 [ / ] 翻阅预览 · T 正文/执行记录 · 空格 折叠/展开 · Enter 继续 · F 分叉 · R 改写 · M 来源/目标 · E 来源 · D 草稿 · Tab 返回对话 · Esc 返回 · ←→ 平移 · Q 关闭轮次树',
       review: '↑↓ 选择 · 空格 勾选 · I 改写 · E 来源 · C 对照 · V 已采纳 · Enter 审最终提示词 · Esc 树',
       compare: 'PgUp/PgDn 浏览两条路径的证据 · Esc 返回审阅',
       prompt: 'Enter 恢复目标并发送 · Shift+Enter 换行 · Esc 返回逐项审阅',
