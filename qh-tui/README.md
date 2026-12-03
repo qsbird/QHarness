@@ -32,6 +32,8 @@ Pi 的 `/tree` 和 `/fork` 也会通过 QHarness 恢复对应的轮次。遇到�
 
 Windows 默认在 `%LOCALAPPDATA%\QHarness-TUI\` 保存每个项目的 SQLite 轮次索引和 Pi JSONL 对话。可通过 `QHARNESS_DATA_DIR` 选择项目外的数据目录。新建路径使用 `qharness/<路径ID>` 本地 Git 分支。
 
+Git 核对和轮次快照由每个项目的后台线程按顺序执行。发送前先核对当前路径，轮次结束后再保存代码状态。等待 Git 时可以继续在 Pi 编辑器里写草稿，后续消息会等前一轮保存完成再发送。
+
 通过原生 `/model` 和 `/thinking` 选择的模型与思考等级会保存在 QHarness 数据目录中。同一项目重开时恢复激活位置的配置，从历史轮分叉时继承该位置的配置。首次打开其他项目时采用最近一次手动选择。Pi 继续负责模型目录和凭据。
 
 代码保存在项目自身的 Git 对象库中。`refs/qharness/states/<OID>` 指向一棵树，其中 `worktree` 是工作目录，`index` 是暂存区，`head` 记录真实提交。`refs/qharness/bases/<HEAD>` 在 Git 垃圾回收时保住该提交。可用 `git show <OID>:worktree/<路径>` 和 `git show <OID>:index/<路径>` 分别检查工作版本与暂存版本。

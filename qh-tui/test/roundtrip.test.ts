@@ -8,6 +8,7 @@ import { fauxProvider, fauxAssistantMessage, fauxToolCall } from '@earendil-work
 import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { Harness } from '../src/harness.js';
 import { Workspace } from '../src/workspace.js';
+import { WorkspaceClient } from '../src/workspace-client.js';
 
 test('preview A3, branch in the same repository, resume A8 after reopen, then send exact reviewed text', async t => {
   const tmp = realpathSync(tmpdir());
@@ -67,9 +68,15 @@ test('preview A3, branch in the same repository, resume A8 after reopen, then se
         tools: ['read'],
       },
     };
-    const inspections = t.mock.method(Workspace.prototype, 'inspect');
+    t.mock.method(Workspace.prototype, 'inspect', () => { throw Error('Git inspection on the UI thread'); });
+    const requests = t.mock.method(WorkspaceClient.prototype, 'call');
+    const restores = t.mock.method(WorkspaceClient.prototype, 'restore');
+    // restore includes its own final inspection inside the worker.
+    const inspections = () => restores.mock.callCount() + requests.mock.calls.filter(
+      call => ['inspect', 'capture', 'captureState'].includes(call.arguments[0])
+    ).length;
     app = await Harness.open(cwd, options);
-    assert.equal(inspections.mock.callCount(), 1, 'first open inspects the checkout once');
+    assert.equal(inspections(), 1, 'first open inspects the checkout once');
     const turns: string[] = [];
     for (let n = 1; n <= 8; n++) {
       if (n === 4) {
@@ -78,16 +85,17 @@ test('preview A3, branch in the same repository, resume A8 after reopen, then se
         git('commit', '-qm', 'eighth');
       }
       await app.send('A-QUESTION-' + n);
+      if (n === 1) assert.equal(inspections(), 3, 'one preflight and one final snapshot per clean send');
       turns.push(app.active().turnId);
     }
     const c8 = git('rev-parse', 'HEAD');
-    const beforePreview = inspections.mock.callCount();
+    const beforePreview = inspections();
     app.preview(turns[2]);
-    assert.equal(inspections.mock.callCount(), beforePreview, 'preview never inspects Git');
+    assert.equal(inspections(), beforePreview, 'preview never inspects Git');
     assert.equal(app.active().turnId, turns[7]);
     assert.equal(git('rev-parse', 'HEAD'), c8);
     await app.activate(turns[2], 'after', { forceFork: true });
-    assert.equal(inspections.mock.callCount() - beforePreview, 3, 'check departure, restored files and post-navigation state');
+    assert.equal(inspections() - beforePreview, 3, 'check departure, restored files and post-navigation state');
     const b = app.active().ref;
     assert.notEqual(b, 'A');
     assert.equal(git('rev-parse', 'HEAD'), c3);

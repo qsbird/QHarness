@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -183,6 +183,79 @@ test('Pi editor selects a model, previews A3 via /qh, then reads A8 with one use
     assert.equal(app.preview(app.active().turnId).turn.kind, 'sync');
     await delay(80);
     assert.doesNotMatch(terminal.output, /SILENT-ASSISTANT-TEXT/);
+
+    // Hold a real git add in its clean filter. Only a responsive Pi main thread
+    // can render the next keystroke and release Git before the filter times out.
+    const gitDir = path.join(root, '.git');
+    const marker = (name: string) => path.join(gitDir, name);
+    writeFileSync(marker('wait-for-editor.cjs'), `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const phase = fs.readFileSync(path.join(__dirname, 'phase'), 'utf8');
+      fs.writeFileSync(path.join(__dirname, phase + '.entered'), '');
+      const end = Date.now() + 20000;
+      while (!fs.existsSync(path.join(__dirname, phase + '.release'))) {
+        if (Date.now() >= end) process.exit(1);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      process.stdout.write(fs.readFileSync(0));
+    `);
+    git('config', 'filter.qh-wait.clean', 'node .git/wait-for-editor.cjs');
+    git('config', 'filter.qh-wait.required', 'true');
+    writeFileSync(marker('info/attributes'), 'state.txt filter=qh-wait\n');
+    const typeWhileGitWaits = async (phase: string) => {
+      await terminal.until(() => existsSync(marker(phase + '.entered')), 'Git did not enter ' + phase);
+      terminal.output = '';
+      terminal.key('\x1b[200~' + phase + '-draft\x1b[201~');
+      await terminal.until(() => terminal.output.includes(phase + '-draft'), 'Pi editor stalled during ' + phase);
+      writeFileSync(marker(phase + '.release'), '');
+    };
+    const parentTurn = app.active().turnId;
+    let deliveries = 0;
+    provider.setResponses([() => {
+      deliveries++;
+      writeFileSync(marker('phase'), 'finish');
+      return fauxAssistantMessage('done');
+    }]);
+    try {
+      writeFileSync(marker('phase'), 'preflight');
+      terminal.submit('check worker');
+      await typeWhileGitWaits('preflight');
+      await typeWhileGitWaits('finish');
+      assert.equal(app.active().turnId, parentTurn);
+      await terminal.until(() => app!.active().turnId !== parentTurn, 'Final snapshot did not finish');
+      assert.equal(deliveries, 1);
+      assert.equal(app.preview(app.active().turnId).turn.parent, parentTurn);
+      writeFileSync(marker('phase'), 'inspect');
+      const checking = app.syncWorkspace();
+      try { await typeWhileGitWaits('inspect'); }
+      finally { writeFileSync(marker('inspect.release'), ''); await checking; }
+
+      const finished = app.active();
+      const callsBeforeStop = provider.state.callCount;
+      writeFileSync(marker('phase'), 'cancel');
+      const cancelled = assert.rejects(app.nativeSession.prompt('cancel during preflight'), /取消|停止/);
+      await terminal.until(() => existsSync(marker('cancel.entered')), 'Cancellable preflight did not start');
+      assert.ok(app.busy);
+      const stopped = app.stop();
+      writeFileSync(marker('cancel.release'), '');
+      await Promise.all([cancelled, stopped]);
+      assert.deepEqual(app.active(), finished);
+      assert.equal(provider.state.callCount, callsBeforeStop);
+
+      writeFileSync(marker('phase'), 'shutdown');
+      const lastCheck = app.syncWorkspace();
+      await terminal.until(() => existsSync(marker('shutdown.entered')), 'Last Git check did not start');
+      stop();
+      stop = undefined;
+      const closing = app.close();
+      assert.equal(app.close(), closing);
+      writeFileSync(marker('shutdown.release'), '');
+      await Promise.all([closing, lastCheck]);
+    } finally {
+      for (const phase of ['preflight', 'finish', 'inspect', 'cancel', 'shutdown'])
+        writeFileSync(marker(phase + '.release'), '');
+    }
   } finally {
     stop?.();
     await app?.close();

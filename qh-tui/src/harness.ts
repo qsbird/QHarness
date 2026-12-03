@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import type { Server } from 'node:net';
-import { assertOutsideProject, Workspace, type Snapshot } from './workspace.js';
+import { assertOutsideProject, type Snapshot } from './workspace.js';
+import { WorkspaceClient } from './workspace-client.js';
 import { PiDriver, type ModelSelection, type PiOptions } from './pi.js';
 import { extractCandidates, type Candidate } from './merge.js';
 import { Store, acquireProjectLock, type Position, type Branch, type Turn } from './store.js';
@@ -47,6 +49,7 @@ interface RunJob {
   selections: Candidate[];
 }
 const key = () => randomUUID();
+const exec = promisify(execFile);
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const positionKey = (p: Pick<Position, 'pathId' | 'turnId'>) => p.pathId + '/' + p.turnId;
 const canonical = (name: string) => (process.platform === 'win32' ? name.toLowerCase() : name);
@@ -64,8 +67,9 @@ export class Harness {
   private watchers: fs.FSWatcher[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private running = false;
+  private checkingInput = false;
   private stopping = false;
-  private closing = false;
+  private closing?: Promise<void>;
   private warning: string | null = null;
   private unsupported: string | null = null;
   private closed = false;
@@ -74,7 +78,7 @@ export class Harness {
   private constructor(
     private db: Store,
     private preferences: Store,
-    private ws: Workspace,
+    private ws: WorkspaceClient,
     private pi: PiDriver,
     private lock: Server,
     private opts: Options
@@ -82,7 +86,7 @@ export class Harness {
 
   static async open(project: string, opts: Options = {}): Promise<Harness> {
     const root = fs.realpathSync.native(
-      execFileSync('git', ['-C', project, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim()
+      (await exec('git', ['-C', project, 'rev-parse', '--show-toplevel'], { windowsHide: true })).stdout.trim()
     );
     const hash = createHash('sha256').update(canonical(root)).digest('hex');
     const base = path.resolve(
@@ -95,11 +99,12 @@ export class Harness {
     let db: Store | undefined;
     let preferences: Store | undefined;
     let pi: PiDriver | undefined;
+    let worker: WorkspaceClient | undefined;
     try {
       fs.mkdirSync(dir, { recursive: true });
       db = new Store(path.join(dir, 'tree.sqlite'));
       preferences = new Store(path.join(base, 'preferences.sqlite'));
-      const ws = new Workspace(root, path.join(dir, 'snapshots'));
+      const ws = worker = new WorkspaceClient(root, path.join(dir, 'snapshots'));
       let app: Harness;
       const options = opts.pi?.extensionFactories?.length
         ? {
@@ -122,9 +127,9 @@ export class Harness {
         : opts.pi;
       pi = await PiDriver.open(root, path.join(dir, 'pi'), db.get<string>('meta', 'piFile'), options);
       app = new Harness(db, preferences, ws, pi, lock, opts);
-      pi.setToolGuard(() => {
+      pi.setToolGuard(async () => {
         const expected = app.active().ref;
-        if (ws.branch() !== expected || app.stopping)
+        if (await ws.call('branch') !== expected || app.stopping)
           throw Error('工具已停止：Git 分支与本轮发送目标不一致或本轮已被中止');
       });
       await app.startup();
@@ -134,12 +139,13 @@ export class Harness {
         const a = app.active();
         pi.restoreSelection(app.savedSelection(a), app.openingTail(a) ?? a.anchor);
       }
-      if (opts.watch !== false) app.watch(root);
+      if (opts.watch !== false) await app.watch(root);
       return app;
     } catch (e) {
       pi?.dispose();
       db?.close();
       preferences?.close();
+      await worker?.close();
       await new Promise<void>((r) => lock.close(() => r()));
       throw e;
     }
@@ -213,9 +219,8 @@ export class Harness {
     }
   }
 
-  private async restoreCursor(a: Position, allowCurrent = false) {
+  private async restoreCursor(a: Position) {
     const tail = this.db.get<string>('pi-cursors', positionKey(a));
-    if (allowCurrent && this.pi.extendsTurn(a.anchor)) return;
     await this.pi.navigate(tail && this.pi.extendsTurn(a.anchor, tail) ? tail : a.anchor);
     this.pi.restoreSelection(this.savedSelection(a));
   }
@@ -258,11 +263,7 @@ export class Harness {
         started();
         if (epoch !== this.inputEpoch) return;
         this.checkNativeWork();
-        await this.reconcile(false);
-        this.guard();
-        if (this.active().pathId !== intended || epoch !== this.inputEpoch)
-          throw Error('发送位置已变化，原路径的消息已取消');
-        await this.run('chat', text, this.ws.load(this.active().snapshot), undefined, [], dispatch);
+        await this.sendChat(text, intended, epoch, dispatch);
       }).finally(started);
       if (queued) {
         // Pi's editor expects a queue submission to complete immediately.
@@ -276,14 +277,13 @@ export class Harness {
     const execute = session.executeBash.bind(session);
     session.executeBash = async (...args) => {
       const a = this.active();
-      this.guard();
-      if (this.running || this.stopping || this.pi.navigating || session.isCompacting)
+      if (this.busy || this.stopping || this.pi.navigating || session.isCompacting)
         throw Error('请等待当前任务结束后再执行终端命令');
       return this.serial(async () => {
-        this.guard();
+        await this.guard();
         this.checkNativeWork();
         const now = this.active();
-        if (a.pathId !== now.pathId || a.turnId !== now.turnId || this.ws.branch() !== a.ref)
+        if (a.pathId !== now.pathId || a.turnId !== now.turnId || await this.ws.call('branch') !== a.ref)
           throw Error('终端命令的 Git 分支或发送位置已经改变');
         const result = await execute(...args);
         this.rememberCursor();
@@ -308,7 +308,7 @@ export class Harness {
     return this.db.list<Draft>('drafts').filter((d) => !d.delivered);
   }
   get busy() {
-    return this.running;
+    return this.running || this.checkingInput;
   }
   watchError() {
     return this.warning;
@@ -348,15 +348,18 @@ export class Harness {
     );
     return p.finally(() => this.changed());
   }
-  private guard() {
-    this.unsupported = this.ws.blockers().join('，') || null;
+  private assertReady() {
     const reason = this.issue();
     if (reason) throw Error(reason);
+  }
+  private async guard() {
+    this.unsupported = (await this.ws.call('blockers')).join('，') || null;
+    this.assertReady();
   }
 
   private async startup() {
     if (!this.value('active')) {
-      const initial = this.ws.inspect();
+      const initial = await this.ws.call('inspect');
       if ('blockers' in initial) throw Error(initial.blockers.join('，'));
       const { ref, snapshot: snap } = initial;
       if (!ref) throw Error('首次打开请检出本地 Git 分支');
@@ -397,31 +400,32 @@ export class Harness {
     const switched = this.value<SwitchJob>('switch');
     const pending = this.value<RunJob>('run');
     if (switched || pending || this.value('hold')) {
-      this.unsupported = this.ws.blockers().join('，') || null;
+      this.unsupported = (await this.ws.call('blockers')).join('，') || null;
       if (this.unsupported) return;
     }
     if (switched) {
-      const snap = this.ws.capture();
-      if (this.matches(switched.to, snap)) {
+      const { snapshot: snap, ref } = await this.ws.call('captureState');
+      if (await this.matches(switched.to, snap)) {
         await this.finishSwitch(switched);
         return;
       }
-      if (this.matches(switched.from, snap))
+      if (await this.matches(switched.from, snap))
         this.db.atomic(() => {
           this.clear('switch');
           this.clear('hold');
         });
       else {
-        this.hold('恢复中断，当前文件已保全，请选择原端、目标端或归属当前位置', snap);
+        this.hold('恢复中断，当前文件已保全，请选择原端、目标端或归属当前位置', snap, ref);
         return;
       }
     }
     if (pending) {
-      if (this.ws.branch() === pending.position.ref) {
+      const state = await this.ws.call('captureState');
+      if (state.ref === pending.position.ref) {
         await this.pi.recoverRun(pending.marker, pending.position.anchor);
-        this.finishRun(pending, this.ws.capture(), '上次进程在本轮完成前退出');
+        this.finishRun(pending, state.snapshot, '上次进程在本轮完成前退出');
       } else {
-        this.hold('中断的运行期间 Git 分支发生变化，请选择当前现场的归属', this.ws.capture());
+        this.hold('中断的运行期间 Git 分支发生变化，请选择当前现场的归属', state.snapshot, state.ref);
         return;
       }
     }
@@ -429,17 +433,18 @@ export class Harness {
     await this.reconcile(true);
     if (!this.issue()) await this.restoreOpeningCursor();
   }
-  private matches(pos: Position, s: Snapshot) {
-    const { head, ref } = this.ws.headAndBranch();
-    return ref === pos.ref && head === s.head && this.ws.load(pos.snapshot).id === s.id;
+  private async matches(pos: Position, s: Snapshot) {
+    const expected = await this.ws.call('load', pos.snapshot);
+    const { head, ref } = await this.ws.call('headAndBranch');
+    return ref === pos.ref && head === s.head && expected.id === s.id;
   }
-  private hold(reason: string, snapshot: Snapshot) {
-    this.set('hold', { reason, snapshot: snapshot.id, ref: this.ws.branch() } satisfies Hold);
+  private hold(reason: string, snapshot: Snapshot, ref: string | null) {
+    this.set('hold', { reason, snapshot: snapshot.id, ref } satisfies Hold);
   }
-  private async reconcile(opening: boolean) {
-    if (this.value('hold') || this.value('switch') || this.value('run')) this.guard();
+  private async reconcile(opening: boolean, inputEpoch?: number) {
+    if (this.value('hold') || this.value('switch') || this.value('run')) await this.guard();
     const active = this.active();
-    const state = this.ws.inspect();
+    const state = await this.ws.call('inspect');
     if ('blockers' in state) {
       this.unsupported = state.blockers.join('，');
       if (opening) return;
@@ -447,12 +452,12 @@ export class Harness {
     }
     this.unsupported = null;
     const { snapshot: s, ref } = state;
-    if (ref === active.ref && this.ws.load(active.snapshot).id === s.id) return s;
+    if (ref === active.ref && (active.snapshot === s.id || (await this.ws.call('load', active.snapshot)).id === s.id)) return s;
     if (ref !== active.ref) {
       const other = this.paths().find((p) => p.materialized && p.ref === ref);
       if (other) {
         const target = dbPos(other, this.turn(other.tip));
-        if (this.matches(target, s)) {
+        if (await this.matches(target, s)) {
           const job: SwitchJob = { from: active, to: target, branch: other };
           this.set('switch', job);
           await this.finishSwitch(job);
@@ -461,32 +466,45 @@ export class Harness {
       }
     }
     if (ref !== active.ref || opening) {
-      this.hold('外部 Git 或离线文件与激活快照不一致。现场已保全，请选择归属或恢复原端', s);
+      this.hold('外部 Git 或离线文件与激活快照不一致。现场已保全，请选择归属或恢复原端', s, ref);
       return;
     }
-    const before = this.ws.load(active.snapshot);
-    const changes = this.ws.changes(before, s);
+    const before = await this.ws.call('load', active.snapshot);
+    const changes = await this.ws.call('changes', before, s);
     const note = ['工作区变更', ...changes];
     if (before.head !== s.head) note.push('Git HEAD ' + before.head + ' → ' + s.head);
     if (before.indexTree !== s.indexTree) note.push('Git 暂存树 ' + before.indexTree + ' → ' + s.indexTree);
+    if (inputEpoch !== undefined && inputEpoch !== this.inputEpoch) throw Error('发送已取消');
     await this.run('sync', note.join('\n'), s);
   }
 
-  private watch(root: string) {
-    const checkWriter = () => {
+  private async watch(root: string) {
+    let checkingWriter = false;
+    let writerChanged = false;
+    const checkWriter = async () => {
       if ((!this.running && !this.pi.session.isBashRunning) || this.stopping || this.closing) return;
+      writerChanged = true;
+      if (checkingWriter) return;
+      checkingWriter = true;
       try {
-        if (this.ws.branch() === this.active().ref) return;
+        while (writerChanged && !this.closing && !this.stopping) {
+          writerChanged = false;
+          const position = this.active();
+          let branch: string | null | undefined;
+          try { branch = await this.ws.call('branch'); }
+          catch (e) { this.warning = errorText(e); }
+          if (this.closing || this.stopping) break;
+          if (branch === position.ref || positionKey(this.active()) !== positionKey(position)) continue;
+          if (this.pi.session.isBashRunning) this.pi.session.abortBash();
+          if (this.running) {
+            this.stopping = true;
+            await this.pi.abort();
+          }
+        }
       } catch (e) {
         this.warning = errorText(e);
-      }
-      if (this.pi.session.isBashRunning) this.pi.session.abortBash();
-      if (!this.running) return;
-      this.stopping = true;
-      void this.pi.abort().catch((e) => {
-        this.warning = errorText(e);
         this.changed();
-      });
+      } finally { checkingWriter = false; }
     };
     let pendingCheck = false;
     let changedWhilePending = false;
@@ -533,9 +551,7 @@ export class Harness {
       });
       this.watchers.push(listener);
       if (fs.statSync(path.join(root, '.git')).isFile()) {
-        const gitDir = execFileSync('git', ['-C', root, 'rev-parse', '--absolute-git-dir'], {
-          encoding: 'utf8',
-        }).trim();
+        const gitDir = (await exec('git', ['-C', root, 'rev-parse', '--absolute-git-dir'], { windowsHide: true })).stdout.trim();
         this.watchers.push(
           fs
             .watch(gitDir, (_event, file) => {
@@ -582,12 +598,23 @@ export class Harness {
   async send(text: string) {
     if (!text.trim()) throw Error('请输入提示词');
     const intended = this.active().pathId;
-    return this.serial(async () => {
-      await this.reconcile(false);
-      this.guard();
-      if (this.active().pathId !== intended) throw Error('发送路径已经变化，请检查输入框目标');
-      return this.run('chat', text, this.ws.load(this.active().snapshot));
-    });
+    const epoch = this.inputEpoch;
+    return this.serial(() => this.sendChat(text, intended, epoch));
+  }
+  private async sendChat(text: string, pathId: string, epoch: number, dispatch?: () => Promise<void>) {
+    this.checkingInput = true;
+    try {
+      if (epoch !== this.inputEpoch) throw Error('发送已取消');
+      const verified = await this.reconcile(false, epoch);
+      this.assertReady();
+      if (this.active().pathId !== pathId || epoch !== this.inputEpoch)
+        throw Error('发送位置已变化或消息已取消');
+      const fixed = verified ?? await this.ws.call('load', this.active().snapshot);
+      if (epoch !== this.inputEpoch) throw Error('发送已取消');
+      return await this.run('chat', text, fixed, undefined, [], dispatch, verified?.id === this.active().snapshot);
+    } finally {
+      this.checkingInput = false;
+    }
   }
   async stop() {
     this.inputEpoch++;
@@ -608,7 +635,8 @@ export class Harness {
     fixed: Snapshot,
     draft?: string,
     selections: Candidate[] = [],
-    nativeDispatch?: () => Promise<void>
+    nativeDispatch?: () => Promise<void>,
+    verified = false
   ) {
     const a = this.active();
     const job: RunJob = {
@@ -624,9 +652,18 @@ export class Harness {
     this.running = true;
     this.stopping = false;
     try {
-      await this.restoreCursor(a, true);
-      if (!this.matches({ ...a, snapshot: fixed.id }, this.ws.capture()))
-        throw Error('输入目标的工作区又有变化，请等待同步后再次发送');
+      // A direct send can use the immediately preceding inspection. A Pi navigation
+      // or a silent sync creates an intervening boundary and needs a fresh check.
+      if (!this.pi.extendsTurn(a.anchor)) {
+        await this.restoreCursor(a);
+        verified = false;
+      }
+      if (!verified) {
+        const state = await this.ws.call('captureState');
+        if (state.ref !== a.ref || state.snapshot.id !== fixed.id)
+          throw Error('输入目标的工作区又有变化，请等待同步后再次发送');
+      }
+      if (this.stopping || this.closing) throw Error('已停止');
       this.set('run', job);
       job.marker = this.pi.mark('operation', { id: job.id, kind });
       this.set('run', job);
@@ -635,7 +672,7 @@ export class Harness {
       try {
         if (this.stopping) throw Error('已停止');
         if (kind === 'sync')
-          await this.pi.sync(text, (name, offset, limit) => this.ws.read(fixed, name, offset, limit));
+          await this.pi.sync(text, (name, offset, limit) => this.ws.call('read', fixed, name, offset, limit));
         else if (nativeDispatch) await nativeDispatch();
         else await this.pi.prompt(text);
       } catch (e) {
@@ -643,12 +680,12 @@ export class Harness {
       }
       if (this.stopping && !failure) failure = '用户已停止';
       this.opts.fault?.('after-delivery');
-      const now = this.ws.capture();
-      if (this.ws.branch() !== a.ref) {
-        this.hold('运行期间 Git 分支发生变化，当前现场已保全', now);
+      const now = await this.ws.call('captureState');
+      if (now.ref !== a.ref) {
+        this.hold('运行期间 Git 分支发生变化，当前现场已保全', now.snapshot, now.ref);
         throw Error(this.issue()!);
       }
-      const t = this.finishRun(job, kind === 'sync' ? fixed : now, failure);
+      const t = this.finishRun(job, kind === 'sync' ? fixed : now.snapshot, failure);
       if (failure) throw Error(failure);
       return t;
     } finally {
@@ -698,7 +735,7 @@ export class Harness {
   private async finishSwitch(job: SwitchJob) {
     await this.restoreCursor(job.to);
     this.opts.fault?.('after-navigate');
-    if (!this.matches(job.to, this.ws.capture())) throw Error('恢复期间工作区再次变化，已保全两端快照');
+    if (!await this.matches(job.to, await this.ws.call('capture'))) throw Error('恢复期间工作区再次变化，已保全两端快照');
     this.db.atomic(() => {
       this.db.put('paths', job.branch.id, { ...job.branch, materialized: true });
       this.set('active', job.to);
@@ -709,12 +746,12 @@ export class Harness {
   private async changeTo(node: Turn, branch: Branch, source: Snapshot, origin: Branch) {
     const to = dbPos(branch, node),
       from = this.active();
-    if (from.turnId === to.turnId && from.pathId === to.pathId && this.matches(to, source)) return;
+    if (from.turnId === to.turnId && from.pathId === to.pathId && await this.matches(to, source)) return;
     this.checkNativeWork();
     this.rememberCursor();
     const job: SwitchJob = { from, to, branch };
-    const target = this.ws.load(to.snapshot);
-    this.ws.checkRestorePaths(source, target);
+    const target = await this.ws.call('load', to.snapshot);
+    await this.ws.call('checkRestorePaths', source, target);
     this.db.atomic(() => {
       if (!branch.materialized) {
         const prior = positionKey({ pathId: origin.id, turnId: node.id });
@@ -725,10 +762,10 @@ export class Harness {
       }
       this.set('switch', job);
     });
-    this.ws.checkout(branch.ref, target, !branch.materialized);
+    await this.ws.call('checkout', branch.ref, target, !branch.materialized);
     this.opts.fault?.('after-ref');
-    const restored = this.ws.restore(target, this.opts.fault ? () => this.opts.fault!('during-restore') : undefined, source);
-    if (!this.matches(to, restored)) throw Error('代码与 Git 状态校验失败，请恢复切换操作');
+    const restored = await this.ws.restore(target, source, this.opts.fault && (() => this.opts.fault!('during-restore')));
+    if (!await this.matches(to, restored)) throw Error('代码与 Git 状态校验失败，请恢复切换操作');
     await this.finishSwitch(job);
   }
   private newBranch(node: Turn): Branch {
@@ -742,8 +779,8 @@ export class Harness {
     const branch = this.pathAt(selected, pathId);
     const branchToUse =
       !forceFork && !rewriting && branch.tip === target.id ? branch : this.newBranch(target);
-    const current = verified ?? this.ws.capture();
-    if (!this.matches(this.active(), current)) throw Error('激活之前工作区又有变化，请重新选择');
+    const current = verified ?? await this.ws.call('capture');
+    if (!await this.matches(this.active(), current)) throw Error('激活之前工作区又有变化，请重新选择');
     await this.changeTo(target, branchToUse, current, branch);
     return { prefill: rewriting ? selected.text : '' };
   }
@@ -753,20 +790,20 @@ export class Harness {
     options: { stop?: boolean; forceFork?: boolean; pathId?: string } = {}
   ) {
     this.checkNativeWork();
-    if (this.running) {
+    if (this.busy) {
       if (!options.stop) throw Error('任务正在运行。请选择停止并切换');
       await this.stop();
     }
     return this.serial(async () => {
       const verified = await this.reconcile(false);
-      if (!verified) this.guard();
+      if (!verified) await this.guard();
       return this.select(id, boundary, !!options.forceFork, options.pathId, verified);
     });
   }
 
   /** Give a mixed/foreign working tree a permanent, selectable recovery point before replacing it. */
-  private preserve(snapshot: Snapshot, parent: Turn) {
-    if (snapshot.id === this.ws.load(parent.after).id) return;
+  private async preserve(snapshot: Snapshot, parent: Turn) {
+    if (snapshot.id === (await this.ws.call('load', parent.after)).id) return;
     const id =
       'saved-' +
       createHash('sha256')
@@ -796,25 +833,25 @@ export class Harness {
   async recover(choice: 'original' | 'target' | 'attach', parentId?: string) {
     return this.serial(async () => {
       this.checkNativeWork();
-      const blocked = this.ws.blockers();
+      const blocked = await this.ws.call('blockers');
       this.unsupported = blocked.join('，') || null;
       if (this.unsupported) throw Error(this.unsupported);
       let active = this.active();
       const job = this.value<SwitchJob>('switch'),
         hold = this.value<Hold>('hold');
       if (!job && !hold) return;
-      const current = this.ws.capture();
+      const current = await this.ws.call('capture');
       const parent = this.turn(active.turnId);
-      if (hold) this.preserve(this.ws.load(hold.snapshot), parent);
-      this.preserve(current, parent);
+      if (hold) await this.preserve(await this.ws.call('load', hold.snapshot), parent);
+      await this.preserve(current, parent);
       const run = this.value<RunJob>('run');
       if (run) {
         await this.pi.recoverRun(run.marker, run.position.anchor);
-        this.finishRun(run, this.ws.load(run.position.snapshot), '运行中分支被外部切换，文件另行保全');
+        this.finishRun(run, await this.ws.call('load', run.position.snapshot), '运行中分支被外部切换，文件另行保全');
         active = this.active();
       }
       if (choice === 'attach') {
-        const ref = this.ws.branch();
+        const ref = await this.ws.call('branch');
         if (!ref) throw Error('归属前请先检出具名 Git 分支');
         const bound = this.paths().find((p) => p.ref === ref && p.materialized);
         const selected = this.turn(parentId ?? bound?.tip ?? active.turnId);
@@ -828,7 +865,7 @@ export class Harness {
           id: key(),
           position: from,
           kind: 'sync',
-          text: '接入外部工作区\n' + this.ws.changes(this.ws.load(selected.after), current).join('\n'),
+          text: '接入外部工作区\n' + (await this.ws.call('changes', await this.ws.call('load', selected.after), current)).join('\n'),
           fixed: current.id,
           marker: this.pi.mark('external', { ref }),
           selections: [],
@@ -845,15 +882,16 @@ export class Harness {
         let failure = '';
         try {
           await this.pi.sync(attach.text, (name, offset, limit) =>
-            this.ws.read(current, name, offset, limit)
+            this.ws.call('read', current, name, offset, limit)
           );
         } catch (e) {
           failure = errorText(e);
         } finally {
           this.running = false;
         }
-        if (this.ws.branch() !== ref) {
-          this.hold('同步期间 Git 分支已切换，请确认归属', this.ws.capture());
+        if (await this.ws.call('branch') !== ref) {
+          const state = await this.ws.call('captureState');
+          this.hold('同步期间 Git 分支已切换，请确认归属', state.snapshot, state.ref);
           throw Error(this.issue()!);
         }
         this.finishRun(attach, current, failure);
@@ -864,16 +902,16 @@ export class Harness {
       const target = choice === 'target' ? job!.to : (job?.from ?? active);
       let b = choice === 'target' ? job!.branch : this.branch(target.pathId);
       // A real branch may have advanced externally. Keep its commits and use a fresh ref for the historical state.
-      const snap = this.ws.load(target.snapshot);
-      const actualHead = this.ws.refHead(b.ref);
+      const snap = await this.ws.call('load', target.snapshot);
+      const actualHead = await this.ws.call('refHead', b.ref);
       if ((actualHead && actualHead !== snap.head) || (!actualHead && b.materialized))
         b = this.newBranch(this.turn(target.turnId));
       const repair: SwitchJob = { from: active, to: { ...target, pathId: b.id, ref: b.ref }, branch: b };
-      this.ws.checkRestorePaths(current, snap);
+      await this.ws.call('checkRestorePaths', current, snap);
       this.set('switch', repair);
-      this.ws.checkout(b.ref, snap, !b.materialized);
-      const restored = this.ws.restore(snap, undefined, current);
-      if (!this.matches(repair.to, restored)) throw Error('恢复校验失败，现场已保全');
+      await this.ws.call('checkout', b.ref, snap, !b.materialized);
+      const restored = await this.ws.restore(snap, current);
+      if (!await this.matches(repair.to, restored)) throw Error('恢复校验失败，现场已保全');
       await this.finishSwitch(repair);
     });
   }
@@ -894,15 +932,13 @@ export class Harness {
       const sourcePath = this.pathAt(this.turn(sourceTip), options.sourcePathId);
       const adopted = new Map<string, Candidate>();
       for (const node of target) for (const item of this.adoptions(node.id)) adopted.set(item.id, item);
-      const evidence = source.slice(n).map((t) => ({
-        id: t.id,
-        body: [
-          t.text,
-          this.preview(t.id).transcript,
-          t.answer,
-          this.ws.describeChanges(this.ws.load(t.before), this.ws.load(t.after)),
-        ].join('\n'),
-      }));
+      const evidence = [];
+      for (const turn of source.slice(n)) {
+        const before = await this.ws.call('load', turn.before);
+        const after = await this.ws.call('load', turn.after);
+        const changes = await this.ws.call('describeChanges', before, after);
+        evidence.push({ id: turn.id, body: [turn.text, this.preview(turn.id).transcript, turn.answer, changes].join('\n') });
+      }
       const candidates = await extractCandidates(this.pi, evidence, [...adopted.values()]);
       const targetAncestors = new Set(target.map((t) => t.id));
       const evidenceIds = new Set(evidence.map((t) => t.id));
@@ -964,23 +1000,26 @@ export class Harness {
       });
       if (!selections.length) throw Error('请至少选择一项结论');
       const verified = await this.reconcile(false);
-      if (!verified) this.guard();
+      if (!verified) await this.guard();
       const target = this.branch(draft.targetPathId);
       const moved = target.tip !== draft.targetTipAtReview;
       if (moved && !stale) throw Error('STALE_TARGET 目标已推进，请选择最新轮或从原轮次分叉');
       const destination = moved && stale === 'latest' ? target.tip : draft.target;
       await this.select(destination, 'after', false, target.id, verified);
-      this.guard();
-      return this.run('merge', reviewedText, this.ws.load(this.active().snapshot), draft.id, selections);
+      this.assertReady();
+      return this.run('merge', reviewedText, await this.ws.call('load', this.active().snapshot), draft.id, selections);
     });
   }
 
-  async close() {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
     this.rememberCursor();
-    this.closing = true;
     clearTimeout(this.timer);
     for (const w of this.watchers) w.close();
+    this.closing = Promise.resolve().then(() => this.shutdown());
+    return this.closing;
+  }
+  private async shutdown() {
     try {
       await this.stop();
     } finally {
@@ -991,6 +1030,7 @@ export class Harness {
       } finally {
         this.db.close();
         this.preferences.close();
+        await this.ws.close();
         await new Promise<void>((r) => this.lock.close(() => r()));
       }
     }

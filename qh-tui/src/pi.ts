@@ -30,7 +30,7 @@ export type PiOptions = Pick<
   extensionFactories?: ExtensionFactory[];
 };
 type NativeDispatch = (text: string, dispatch: () => Promise<void>, queued: boolean) => Promise<void>;
-type SnapshotReader = (path: string, offset?: number, limit?: number) => string;
+type SnapshotReader = (path: string, offset?: number, limit?: number) => string | Promise<string>;
 export interface ModelSelection {
   provider: string;
   modelId: string;
@@ -73,7 +73,7 @@ function contentText(content: unknown): string {
 /** Owns one persisted Pi tree. QHarness separately records which leaf to activate. */
 export class PiDriver {
   readonly file: string;
-  private toolGuard?: () => void;
+  private toolGuard?: () => void | Promise<void>;
   private guardError?: Error;
   private internalTarget?: string;
   private readonly originalPrompt: AgentSession['prompt'];
@@ -94,7 +94,7 @@ export class PiDriver {
       const prior = await sdkGuard?.(context, signal);
       if (prior?.block || context.toolCall.name === 'snapshot_read') return prior;
       try {
-        this.toolGuard?.();
+        await this.toolGuard?.();
         return prior;
       } catch (err) {
         this.guardError = err instanceof Error ? err : new Error(String(err));
@@ -154,7 +154,7 @@ export class PiDriver {
       async execute(_id, params) {
         if (!reader.current) throw new Error('当前轮次没有可读的固定快照');
         return {
-          content: [{ type: 'text', text: reader.current(params.path, params.offset, params.limit) }],
+          content: [{ type: 'text', text: await reader.current(params.path, params.offset, params.limit) }],
           details: {},
         };
       },
@@ -353,7 +353,7 @@ export class PiDriver {
     await this.navigate(anchor);
   }
 
-  setToolGuard(guard: () => void): void {
+  setToolGuard(guard: () => void | Promise<void>): void {
     this.toolGuard = guard;
   }
 

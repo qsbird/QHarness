@@ -156,11 +156,12 @@ export class Workspace {
       throw new Error("采集期间 Git 状态已变化");
     return { snapshot: this.save({ head, indexTree, worktree }), ref };
   }
-  capture(): Snapshot {
+  captureState() {
     const state = this.inspect();
     if ("blockers" in state) throw new Error(state.blockers.join(" / "));
-    return state.snapshot;
+    return state;
   }
+  capture(): Snapshot { return this.captureState().snapshot; }
   load(id: string): Snapshot {
     if (!gitOid.test(id)) throw new Error("无效的 Git 轮次标识");
     const cached = this.images.get(id);
