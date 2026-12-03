@@ -1,4 +1,4 @@
-import { AgentSessionRuntime, InteractiveMode } from './pi-sdk.js';
+import { AgentSessionRuntime, CustomEditor, InteractiveMode } from './pi-sdk.js';
 import type {
   AgentSession,
   ExtensionContext,
@@ -10,6 +10,7 @@ import { Editor, setKeybindings, setKittyProtocolActive } from '@earendil-works/
 import type { Harness } from './harness.js';
 import { registerNativeNavigation } from './native-navigation.js';
 import { destinationLine, editorTheme, Workbench } from './tui.js';
+import { TabGesture } from './tab-gesture.js';
 
 type Location = { pathId: string; turnId: string };
 const key = (pos: Location) => pos.pathId + '/' + pos.turnId;
@@ -156,6 +157,8 @@ export function createNativeUI() {
     widgetKey = '';
   let refreshing = false;
   const drafts = new Map<string, string>();
+  const tab = new TabGesture();
+  let offInput: (() => void) | undefined;
 
   function updateWidget() {
     if (!app || !ui) return;
@@ -187,10 +190,10 @@ export function createNativeUI() {
     }
     updateWidget();
   }
-  async function tree(ctx: ExtensionContext) {
+  async function tree(ctx: ExtensionContext, originalDraft?: string) {
     if (!app || view || !ctx.hasUI) return;
     const previous = app.active(),
-      draft = ctx.ui.getEditorText();
+      draft = originalDraft ?? ctx.ui.getEditorText();
     const result = await ctx.ui
       .custom<{ prefill: string } | undefined>(
         (tui, theme, keys, done) => {
@@ -204,7 +207,8 @@ export function createNativeUI() {
             () => tui.terminal.rows,
             () => tui.requestRender(),
             done,
-            theme
+            theme,
+            () => tab.returning()
           );
           return view;
         },
@@ -215,7 +219,7 @@ export function createNativeUI() {
       });
     if (result || key(previous) !== key(app.active())) {
       await restored(ctx, result?.prefill ?? '', previous, draft);
-    } else {
+    } else if (ctx.ui.getEditorText() !== draft) {
       ctx.ui.setEditorText(draft);
     }
   }
@@ -223,6 +227,23 @@ export function createNativeUI() {
     pi.on('session_start', (_event, ctx) => {
       if (!app || !ctx.hasUI) return;
       ui = ctx.ui;
+      offInput?.();
+      tab.reset();
+      ctx.ui.setEditorComponent((tui, theme, keys) => {
+        const editor = new CustomEditor(tui, theme, keys, { embedWorkingStatus: true });
+        const chat = {
+          focused: () => editor.focused && !view,
+          draft: () => editor.getExpandedText(),
+          complete: () => { editor.handleInput('\t'); tui.requestRender(); },
+          open: (draft: string) => {
+            void tree(ctx, draft).catch(error => ctx.ui.notify(String(error), 'error'));
+          },
+        };
+        offInput = ctx.ui.onTerminalInput(data =>
+          tab.input(data, tui.terminal.kittyProtocolActive, chat) ? { consume: true } : undefined
+        );
+        return editor;
+      });
       widgetKey = '';
       updateWidget();
     });
@@ -230,7 +251,7 @@ export function createNativeUI() {
       description: '回看轮次、分叉、比较与恢复代码',
       handler: (_args, ctx) => tree(ctx),
     });
-    pi.registerShortcut('f6', { description: '打开 QHarness 轮次树并保留草稿', handler: tree });
+    pi.registerShortcut('f6', { description: '打开 QHarness 轮次树并保留草稿', handler: ctx => tree(ctx) });
     registerNativeNavigation(pi, () => app, restored);
   };
   function createMode(harness: Harness, options: InteractiveModeOptions = {}) {
@@ -263,6 +284,9 @@ export function createNativeUI() {
       }
     });
     disconnect = () => {
+      offInput?.();
+      offInput = undefined;
+      tab.reset();
       off();
       detach();
       if (pending) clearImmediate(pending);

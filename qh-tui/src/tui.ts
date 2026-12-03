@@ -1,5 +1,6 @@
 import {
   Editor,
+  isKeyRepeat,
   matchesKey,
   replaceControlCharacters,
   sliceByColumn,
@@ -143,7 +144,8 @@ export class Workbench implements Component {
     private rows: () => number,
     private repaint: () => void,
     private close: (result?: { prefill: string }) => void,
-    private theme?: Pick<Theme, 'fg' | 'bg' | 'bold'>
+    private theme?: Pick<Theme, 'fg' | 'bg' | 'bold'>,
+    private onReturnTab?: () => void
   ) {
     this.editor.disableSubmit = true;
     this.enterTree();
@@ -478,6 +480,13 @@ export class Workbench implements Component {
   }
   private async treeKey(data: string) {
     if (this.working) return;
+    if (matchesKey(data, 'tab')) {
+      if (!isKeyRepeat(data)) {
+        this.onReturnTab?.();
+        this.close();
+      }
+      return;
+    }
     if (data === 'q') {
       this.close();
       return;
@@ -567,9 +576,9 @@ export class Workbench implements Component {
     const fold = row?.hasChildren ? (this.folded.has(row.turn.id) ? '空格 展开' : '空格 折叠') : '';
     const rewrite = row && (row.turn.kind === 'chat' || row.turn.kind === 'merge') ? 'R 改写' : '';
     const groups = [
-      ['↑↓ 预览', fold, 'Enter 继续', 'F 分叉', rewrite, this.source ? 'M 选目标' : 'M 合入', 'Esc 返回', 'F1 键位'],
-      ['↑↓ 预览', 'Enter 继续', 'F 分叉', 'Esc 返回', 'F1 键位'],
-      ['F1 键位', '↑↓ 预览', 'Esc 返回'],
+      ['↑↓ 预览', fold, 'Enter 继续', 'F 分叉', rewrite, this.source ? 'M 选目标' : 'M 合入', 'Tab 返回', 'F1 键位'],
+      ['↑↓ 预览', 'Enter 继续', 'F 分叉', 'Tab 返回', 'F1 键位'],
+      ['F1 键位', '↑↓ 预览', 'Tab 返回'],
       ['F1 键位', '↑↓ 预览'],
       ['F1 键位'],
     ];
@@ -752,7 +761,7 @@ export class Workbench implements Component {
     };
     const title = this.screen === 'tree' ? this.treeHeading(width) : bold('QHarness  /  ' + titles[this.screen]);
     const hints: Record<Screen, string> = {
-      tree: '↑↓ 预览 · 空格 折叠/展开 · Enter 继续 · F 分叉 · R 改写 · M 来源/目标 · E 来源 · D 草稿 · Esc 返回对话 · ←→ 平移 · PgUp/PgDn 预览正文 · Q 关闭轮次树',
+      tree: '↑↓ 预览 · 空格 折叠/展开 · Enter 继续 · F 分叉 · R 改写 · M 来源/目标 · E 来源 · D 草稿 · Tab 返回对话 · Esc 返回 · ←→ 平移 · PgUp/PgDn 预览正文 · Q 关闭轮次树',
       review: '↑↓ 选择 · 空格 勾选 · I 改写 · E 来源 · C 对照 · V 已采纳 · Enter 审最终提示词 · Esc 树',
       compare: 'PgUp/PgDn 浏览两条路径的证据 · Esc 返回审阅',
       prompt: 'Enter 恢复目标并发送 · Shift+Enter 换行 · Esc 返回逐项审阅',

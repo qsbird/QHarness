@@ -13,6 +13,7 @@ const sdk: typeof import('@earendil-works/pi-coding-agent') = createRequire(impo
 export const {
   AgentSessionRuntime,
   InteractiveMode,
+  CustomEditor,
   createAgentSession,
   createExtensionRuntime,
   DefaultResourceLoader,
