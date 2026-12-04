@@ -88,14 +88,18 @@ test('native prompts preserve a settings-only cursor across restart, and queued 
       },
     ]);
     const first = app.nativeSession.prompt('first message');
+    assert.equal(app.nativePendingInput(start.pathId)?.text, 'first message');
     await streaming;
+    assert.equal(app.nativePendingInput(start.pathId), undefined);
     assert.equal(await app.nativeSession.followUp('second message'), 'queued');
     assert.equal(app.nativeQueued, 1);
+    assert.deepEqual(app.nativePendingInput(start.pathId), { pathId: start.pathId, text: 'second message', queued: true });
     release();
     await first;
     // Join the serial queue after the follow-up to inspect the durable result.
     await app.syncWorkspace();
     assert.deepEqual(requests, ['two', 'two']);
+    assert.equal(app.nativePendingInput(start.pathId), undefined);
     const chats = app.turns().filter((t) => t.kind === 'chat');
     assert.deepEqual(
       chats.map((t) => t.text),
@@ -125,6 +129,8 @@ test('native prompts preserve a settings-only cursor across restart, and queued 
     await Promise.all([active, switchToB]);
     assert.notEqual(app.active().pathId, start.pathId);
     assert.equal(app.nativeQueued, 0);
+    assert.equal(app.nativePendingInput(start.pathId), undefined);
+    assert.equal(app.nativePendingInput(app.active().pathId), undefined);
     assert.equal(
       app.turns().some((t) => t.text === 'stay on A'),
       false

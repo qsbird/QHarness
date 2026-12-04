@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall } from '@earendil-works/pi-ai';
 import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
+import type { ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import type { Terminal } from '@earendil-works/pi-tui';
 import { Harness } from '../src/harness.js';
 import { createNativeUI } from '../src/native-ui.js';
@@ -43,16 +44,16 @@ class RecordingTerminal implements Terminal {
     this.key('\x1b[200~' + s + '\x1b[201~');
     this.key('\r');
   }
-  async until(condition: () => boolean, label: string) {
+  async until(condition: () => boolean, label: string, timeout = 20_000) {
     const start = Date.now();
     while (!condition()) {
-      if (Date.now() - start > 20_000) throw Error(label + '\n' + this.output.slice(-1600));
+      if (Date.now() - start > timeout) throw Error(label + '\n' + this.output.slice(-1600));
       await delay(25);
     }
   }
 }
 
-test('Pi editor opens the tree with Tab or either command, preserves its draft and sends once to A8', async () => {
+test('Pi editor opens the tree with Tab or either command, preserves its draft and sends once to A8', async (t) => {
   const parent = realpathSync(tmpdir());
   const home = mkdtempSync(path.join(parent, 'qh-ui-'));
   const root = path.join(home, 'repo');
@@ -89,6 +90,7 @@ test('Pi editor opens the tree with Tab or either command, preserves its draft a
     });
     runtime.registerNativeProvider(provider.provider);
     const ui = createNativeUI();
+    let editorUI: ExtensionUIContext;
     app = await Harness.open(root, {
       watch: false,
       dataDir: path.join(home, 'db'),
@@ -101,7 +103,9 @@ test('Pi editor opens the tree with Tab or either command, preserves its draft a
           retry: { enabled: false },
           compaction: { enabled: false },
         }),
-        extensionFactories: [ui.extension],
+        extensionFactories: [ui.extension, pi => {
+          pi.on('session_start', (_event, ctx) => { editorUI = ctx.ui; });
+        }],
       },
     });
     const hidden = 'SILENT-ASSISTANT-TEXT';
@@ -124,6 +128,19 @@ test('Pi editor opens the tree with Tab or either command, preserves its draft a
     void mode.run();
     await terminal.until(() => terminal.output.includes('发送到'), 'Missing send target');
     assert.doesNotMatch(terminal.output, /SILENT-ASSISTANT-TEXT/);
+    await t.test('the last edit paints while idle without another keystroke', async () => {
+      terminal.output = '';
+      terminal.key('中');
+      await terminal.until(() => terminal.output.includes('中'), 'Typed character did not paint', 750);
+      await delay(100);
+      terminal.output = '';
+      editorUI.pasteToEditor('文');
+      await terminal.until(() => terminal.output.includes('中文'), 'Paste required another key to paint', 750);
+      terminal.output = '';
+      editorUI.setEditorText('回填的草稿');
+      await terminal.until(() => terminal.output.includes('回填的草稿'), 'Restored draft required another key to paint', 750);
+    });
+    editorUI!.setEditorText('');
     terminal.submit('/model qh-fixture/second');
     await terminal.until(() => app!.nativeSession.model?.id === 'second', 'Native /model failed');
     const beforePreview = app.turns().length;
@@ -267,7 +284,15 @@ test('Pi editor opens the tree with Tab or either command, preserves its draft a
     }]);
     try {
       writeFileSync(marker('phase'), 'preflight');
+      terminal.output = '';
+      const submittedAt = performance.now();
       terminal.submit('check worker');
+      await t.test('Enter acknowledges the actual prompt before Git releases it', async () => {
+        await terminal.until(() => /待发送[^\n]*check worker/.test(terminal.output), 'No prompt visible during preflight', 750);
+        assert.equal(deliveries, 0);
+        assert.equal(app!.active().turnId, parentTurn);
+        t.diagnostic('Enter to pending prompt in the terminal: ' + Math.round(performance.now() - submittedAt) + ' ms');
+      });
       await typeWhileGitWaits('preflight');
       await typeWhileGitWaits('finish');
       assert.equal(app.active().turnId, parentTurn);
@@ -289,6 +314,7 @@ test('Pi editor opens the tree with Tab or either command, preserves its draft a
       writeFileSync(marker('cancel.release'), '');
       await Promise.all([cancelled, stopped]);
       assert.deepEqual(app.active(), finished);
+      assert.equal(app.nativePendingInput(finished.pathId), undefined);
       assert.equal(provider.state.callCount, callsBeforeStop);
 
       writeFileSync(marker('phase'), 'shutdown');

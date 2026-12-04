@@ -61,6 +61,8 @@ const dbPos = (p: Branch, t: Turn): Position => ({
   anchor: t.anchor,
 });
 
+type PendingInput = { pathId: string; text: string; queued: boolean };
+
 export class Harness {
   private queue: Promise<void> = Promise.resolve();
   private listeners = new Set<() => void>();
@@ -74,7 +76,7 @@ export class Harness {
   private unsupported: string | null = null;
   private closed = false;
   private inputEpoch = 0;
-  private waitingInputs = 0;
+  private readonly pendingInputs = new Set<PendingInput>();
   private constructor(
     private db: Store,
     private preferences: Store,
@@ -190,7 +192,14 @@ export class Harness {
     return this.pi.silent;
   }
   get nativeQueued() {
-    return this.waitingInputs;
+    let count = 0;
+    for (const input of this.pendingInputs) if (input.queued) count++;
+    return count;
+  }
+  nativePendingInput(pathId: string): Readonly<PendingInput> | undefined {
+    let latest: PendingInput | undefined;
+    for (const input of this.pendingInputs) if (input.pathId === pathId) latest = input;
+    return latest;
   }
   isInternalPiTarget(id: string) {
     return this.pi.isInternalTarget(id);
@@ -242,29 +251,34 @@ export class Harness {
   }
 
   attachNativeInput(): () => void {
+    const session = this.pi.session;
     const detach = this.pi.attachInput(async (text, dispatch, queued) => {
       const intended = this.active().pathId;
       const epoch = this.inputEpoch;
-      let waiting = queued;
-      if (waiting) {
-        this.waitingInputs++;
-        this.changed();
-      }
-      const started = () => {
-        if (waiting) {
-          waiting = false;
-          this.waitingInputs--;
-          this.changed();
-        }
+      const input = { pathId: intended, text, queued };
+      this.pendingInputs.add(input);
+      this.changed();
+      const removePending = () => {
+        if (this.pendingInputs.delete(input)) this.changed();
       };
       const submission = this.serial(async () => {
         // Pi announces compaction_end just before releasing its compaction controller.
         if (queued && this.pi.session.isCompacting) await this.pi.session.waitForIdle();
-        started();
         if (epoch !== this.inputEpoch) return;
+        if (input.queued) {
+          input.queued = false;
+          this.changed();
+        }
         this.checkNativeWork();
-        await this.sendChat(text, intended, epoch, dispatch);
-      }).finally(started);
+        await this.sendChat(text, intended, epoch, async () => {
+          // Start listening after any silent sync. Pi displays this submission in
+          // its transcript on message_start, even when a template rewrites it.
+          const off = session.subscribe(event => {
+            if (event.type === 'message_start' && event.message.role === 'user') removePending();
+          });
+          try { await dispatch(); } finally { off(); }
+        });
+      }).finally(removePending);
       if (queued) {
         // Pi's editor expects a queue submission to complete immediately.
         void submission.catch((e) => {
@@ -273,7 +287,6 @@ export class Harness {
         });
       } else await submission;
     });
-    const session = this.pi.session;
     const execute = session.executeBash.bind(session);
     session.executeBash = async (...args) => {
       const a = this.active();

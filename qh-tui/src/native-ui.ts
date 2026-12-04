@@ -6,13 +6,38 @@ import type {
   InteractiveModeOptions,
   SessionEntry,
 } from '@earendil-works/pi-coding-agent';
-import { Editor, isKeyRelease, isKeyRepeat, matchesKey, setKeybindings, setKittyProtocolActive } from '@earendil-works/pi-tui';
+import {
+  Container, Editor, Text, TruncatedText, isKeyRelease, isKeyRepeat, matchesKey, replaceControlCharacters,
+  setKeybindings, setKittyProtocolActive, stripTerminalSequences,
+} from '@earendil-works/pi-tui';
 import type { Harness } from './harness.js';
 import { registerNativeNavigation } from './native-navigation.js';
 import { destinationLine, editorTheme, Workbench } from './tui.js';
 
 type Location = { pathId: string; turnId: string };
 const key = (pos: Location) => pos.pathId + '/' + pos.turnId;
+
+class ChatEditor extends CustomEditor {
+  openTree?: () => void;
+
+  override handleInput(data: string) {
+    if (matchesKey(data, 'tab')) {
+      if (!isKeyRepeat(data) && !isKeyRelease(data)) this.openTree?.();
+      return;
+    }
+    super.handleInput(data);
+    // Pi's extension paste API calls handleInput outside the terminal key loop.
+    this.tui.requestRender();
+  }
+  override setText(text: string) {
+    super.setText(text);
+    this.tui.requestRender();
+  }
+  override insertTextAtCursor(text: string) {
+    super.insertTextAtCursor(text);
+    this.tui.requestRender();
+  }
+}
 
 // The transcript can start after compaction; classify entries using their full parent chain.
 export function visibleHistory(entries: SessionEntry[], branch: SessionEntry[]): SessionEntry[] {
@@ -154,6 +179,7 @@ export function createNativeUI() {
   let rendered: Location | undefined,
     pending: NodeJS.Immediate | undefined,
     widgetKey = '';
+  let pendingText: string | undefined, destinationKey = '', destination = '';
   let refreshing = false;
   const drafts = new Map<string, string>();
 
@@ -161,13 +187,28 @@ export function createNativeUI() {
     if (!app || !ui) return;
     const active = app.active(),
       notice = app.issue() || app.watchError() || '';
+    const input = app.nativePendingInput(active.pathId);
     const queued = app.nativeQueued;
-    const signature = key(active) + '\n' + queued + '\n' + notice;
-    if (signature === widgetKey) return;
+    const location = key(active) + '\n' + active.ref;
+    const signature = location + '\n' + queued + '\n' + !!input?.queued + '\n' + notice;
+    if (signature === widgetKey && pendingText === input?.text) return;
     widgetKey = signature;
-    const lines = [destinationLine(app) + (queued ? ' · 等待发送 ' + queued + ' 条' : '')];
-    if (notice) lines.push(notice.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ') + ' · /qh 查看');
-    ui.setWidget('qh-destination', lines, { placement: 'aboveEditor' });
+    pendingText = input?.text;
+    if (location !== destinationKey) {
+      destination = destinationLine(app);
+      destinationKey = location;
+    }
+    const panel = new Container();
+    panel.addChild(new Text(destination + (queued ? ' · 等待发送 ' + queued + ' 条' : ''), 1, 0));
+    if (notice) panel.addChild(new Text(notice.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ') + ' · /qh 查看', 1, 0));
+    if (input) {
+      const label = input.queued ? '等待上一轮' : '核对工作区';
+      // Bound the transient row even when the expanded paste spans many pages.
+      const excerpt = input.text.length > 512 ? input.text.slice(0, 512) + '…' : input.text;
+      const preview = replaceControlCharacters(stripTerminalSequences(excerpt).replace(/\s+/g, ' '));
+      panel.addChild(new TruncatedText('待发送（' + label + '） ' + preview, 1));
+    }
+    ui.setWidget('qh-destination', () => panel, { placement: 'aboveEditor' });
   }
   async function restored(ctx: ExtensionContext, prefill: string, previous: Location, draft: string) {
     if (!app || !runtime) return;
@@ -224,14 +265,8 @@ export function createNativeUI() {
       if (!app || !ctx.hasUI) return;
       ui = ctx.ui;
       ctx.ui.setEditorComponent((tui, theme, keys) => {
-        const editor = new CustomEditor(tui, theme, keys, { embedWorkingStatus: true });
-        const nativeInput = editor.handleInput.bind(editor);
-        editor.handleInput = data => {
-          if (!matchesKey(data, 'tab')) return nativeInput(data);
-          if (!isKeyRepeat(data) && !isKeyRelease(data)) {
-            void tree(ctx).catch(error => ctx.ui.notify(String(error), 'error'));
-          }
-        };
+        const editor = new ChatEditor(tui, theme, keys, { embedWorkingStatus: true });
+        editor.openTree = () => { void tree(ctx).catch(error => ctx.ui.notify(String(error), 'error')); };
         return editor;
       });
       widgetKey = '';
