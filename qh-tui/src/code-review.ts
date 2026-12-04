@@ -56,8 +56,12 @@ export function parsePatch(patch: string): ReviewPatch {
   return result;
 }
 
+/** Inclusive, zero-based line indexes in the original unified hunk (both sides). */
 export interface ReviewDescription {
-  anchor: CodeAnchor;
+  file: string;
+  hunk: number;
+  first: number;
+  last: number;
   text: string;
 }
 
@@ -74,6 +78,7 @@ export interface ReviewRelation {
   from: string;
   to: string;
   kind: string;
+  confirmed: boolean;
   detail: string;
   anchor: CodeAnchor;
 }
@@ -98,6 +103,7 @@ export interface AnalysisResult {
 }
 
 export interface NodeIntroduction {
+  short: string;
   category: '讨论' | '代码修改' | '测试' | '其他' | '代码Review';
   text: string;
 }
@@ -115,7 +121,15 @@ export interface CodeReview {
   files: ReviewFile[];
 }
 
+export interface FileReading {
+  row: number;
+  column: number;
+  /** Wrapped line or annotation padding relative to the source row. */
+  subrow?: number;
+}
+
 export interface ReviewReading {
+  positions?: Record<string, FileReading>;
   file: string;
   anchor?: CodeAnchor;
   draft: string;
@@ -140,7 +154,7 @@ export function parseIntroduction(answer: string, review: boolean): NodeIntroduc
   const text = phrase(raw.text);
   if (!text) throw Error('模型未返回简介');
   const category = raw.category;
-  return { text, category: review ? '代码Review' : category === '讨论' || category === '代码修改' || category === '测试' ? category : '其他' };
+  return { text, short: Array.from(phrase(raw.short) || text.split(/[。！？\n]/)[0] || text).slice(0, 24).join(''), category: review ? '代码Review' : category === '讨论' || category === '代码修改' || category === '测试' ? category : '其他' };
 }
 
 export function parseReviewResult(
@@ -162,11 +176,51 @@ export function parseReviewResult(
   if (kind === 'analysis') {
     const overview = phrase(raw.overview);
     if (!overview || !Array.isArray(raw.notes)) throw Error('模型未返回概要或代码说明');
-    const notes = items(raw.notes).flatMap(item => {
-      const row = record(item), anchor = point(row.anchor), text = phrase(row.text);
-      return anchor && text ? [{ anchor, text }] : [];
-    });
-    if (raw.notes.length && !notes.length) throw Error('模型说明的代码位置均无法核对');
+    const notes: ReviewDescription[] = [];
+    const ranges = new Map<string, ReviewDescription[]>();
+    for (const item of raw.notes) {
+      const { file, hunk, first, last, text: value } = record(item);
+      if (typeof file !== 'string' || typeof hunk !== 'number' ||
+          typeof first !== 'number' || typeof last !== 'number') continue;
+      const key = JSON.stringify([file, hunk]), body = evidence.get(key);
+      const text = phrase(value);
+      if (!body || !text || !Number.isSafeInteger(first) || !Number.isSafeInteger(last) ||
+          first < 0 || last < first || last >= body.lines.length) continue;
+      if (!ranges.has(key)) ranges.set(key, []);
+      ranges.get(key)!.push({ file, hunk, first, last, text });
+    }
+    for (const { file, hunk } of coverage.included) {
+      const key = JSON.stringify([file, hunk]), body = evidence.get(key);
+      if (!body) continue;
+      // Identical spans describe one section. Reject ambiguous overlaps, keeping
+      // unrelated changes in the same hunk usable.
+      const candidates = [...new Map((ranges.get(key) ?? []).map(note =>
+        [note.first + '/' + note.last, note])).values()].sort((a, b) => a.first - b.first || a.last - b.last);
+      let row = 0;
+      const gap = (end: number, reason: string) => {
+        while (row < end) {
+          if (!/^[+-]/.test(body.lines[row]!.text)) { row++; continue; }
+          const first = row++;
+          while (row < end && /^[+-]/.test(body.lines[row]!.text)) row++;
+          notes.push({ file, hunk, first, last: row - 1, text: reason });
+        }
+      };
+      for (let i = 0; i < candidates.length; i++) {
+        const note = candidates[i]!;
+        gap(note.first, '该处修改缺少可核对的说明');
+        let last = note.last;
+        let j = i;
+        while (candidates[j + 1] && candidates[j + 1]!.first <= last)
+          last = Math.max(last, candidates[++j]!.last);
+        if (j > i) gap(last + 1, '模型说明范围重叠，无法对应此处修改');
+        else {
+          if (body.lines.slice(note.first, last + 1).some(line => /^[+-]/.test(line.text))) notes.push(note);
+          row = last + 1;
+        }
+        i = j;
+      }
+      gap(body.lines.length, '该处修改缺少可核对的说明');
+    }
     return { overview, notes, coverage };
   }
   if (!Array.isArray(raw.symbols) || !Array.isArray(raw.relations)) throw Error('模型未返回符号清单或关系');
@@ -188,7 +242,20 @@ export function parseReviewResult(
   for (const item of raw.relations) {
     const row = record(item), from = phrase(row.from), to = phrase(row.to);
     const anchor = point(row.anchor), kind = phrase(row.kind), detail = phrase(row.detail);
-    if (anchor && ids.has(from) && ids.has(to) && kind) relations.push({ from, to, anchor, kind, detail });
+    if (anchor && ids.has(from) && ids.has(to) && kind) {
+      const source = symbols.find(symbol => symbol.id === from)!;
+      const target = symbols.find(symbol => symbol.id === to)!;
+      const quote = phrase(row.quote);
+      const lines = evidence.get(JSON.stringify([anchor.file, anchor.hunk]))!.lines;
+      const witness = lines.filter(line => line[anchor.side] !== undefined &&
+        line[anchor.side]! >= anchor.start && line[anchor.side]! <= anchor.end).map(line => line.text.slice(1)).join('\n');
+      const owner = target.group.split('::').pop()!;
+      const member = target.name.split('(')[0]!.trim().split(/\s+|::/).pop()!;
+      const confirmed = source.anchor.file === anchor.file && source.anchor.hunk === anchor.hunk &&
+        source.anchor.side === anchor.side && source.anchor.start <= anchor.start && source.anchor.end >= anchor.end &&
+        !!member && !!owner && quote.includes(owner + '::' + member + '(') && witness.includes(quote);
+      relations.push({ from, to, anchor, kind, detail, confirmed });
+    }
     else if (from || to) unresolved.push(from + ' → ' + to + ' · 关系位置或端点无法核对');
   }
   return { symbols, relations, unresolved, coverage };

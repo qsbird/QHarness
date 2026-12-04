@@ -40,6 +40,7 @@ export interface WorkbenchPort extends Partial<Omit<CodeReviewPort, 'active' | '
   paths(): readonly Path[];
   turns(): readonly Node[];
   preview(id: string): { turn: Node; transcript: string; sources: string[] };
+  cachedIntroduction?(id: string): BackgroundResult<NodeIntroduction> | undefined;
   nodeIntroduction?(id: string, retry?: boolean): BackgroundResult<NodeIntroduction> | undefined;
   activate(
     id: string,
@@ -93,6 +94,9 @@ type TreeInk = 'accent' | 'borderMuted' | 'muted' | 'success' | 'warning' | 'err
 const ansiInk: Record<TreeInk, number> = {
   accent: 36, borderMuted: 90, muted: 90, success: 32, warning: 33, error: 31,
 };
+const categoryStyle: Record<NodeIntroduction['category'], [string, number]> = {
+  '讨论': ['○', 34], '代码修改': ['◆', 36], '测试': ['▲', 33], '代码Review': ['◎', 35], '其他': ['□', 37],
+};
 interface RowFrame {
   selected: boolean;
   live: boolean;
@@ -117,6 +121,7 @@ export class Workbench implements Component {
   private pathHint = '';
   private source?: { id: string; pathId: string; label: string };
   private detailOffset = 0;
+  private previousPreview: 'intro' | 'body' = 'intro';
   private previewMode: PreviewMode = 'intro';
   private previewPane?: { x: number; y: number; height: number };
   private answerBody?: { turn: Node; text: string };
@@ -221,7 +226,7 @@ export class Workbench implements Component {
     this.highlighted = row.turn.id;
     this.pathHint = row.pathId;
     this.detailOffset = 0;
-    this.previewMode = 'intro';
+    if (this.previewMode === 'trace') this.previewMode = this.previousPreview;
   }
   private evidence(id: string) {
     if (this.treeData().nodes.get(id)?.kind === 'review') return clean(this.app.preview(id).transcript);
@@ -423,6 +428,9 @@ export class Workbench implements Component {
     });
   }
   handleMouse(event: TuiMouseEvent) {
+    if (this.screen === 'codeReview' && !this.help && !this.dialog && this.codeReview?.mouse(event)) {
+      this.repaint(); return { handled: true };
+    }
     const pane = this.previewPane;
     if (event.type !== 'wheel' || !event.wheelDelta || this.screen !== 'tree' || this.help || this.dialog ||
         !pane || event.x < pane.x || event.y < pane.y || event.y >= pane.y + pane.height) return;
@@ -552,8 +560,13 @@ export class Workbench implements Component {
       this.detailOffset = Math.max(0, this.detailOffset + (up ? -step : step));
       return;
     }
+    if (matchesKey(data, 'ctrl+t') || (this.previewMode === 'trace' && matchesKey(data, 'escape'))) {
+      if (this.previewMode === 'trace') this.previewMode = this.previousPreview;
+      else { this.previousPreview = this.previewMode; this.previewMode = 'trace'; }
+      this.detailOffset = 0; return;
+    }
     if (data === 't') {
-      this.previewMode = this.previewMode === 'intro' ? 'body' : this.previewMode === 'body' ? 'trace' : 'intro';
+      this.previewMode = (this.previewMode === 'trace' ? this.previousPreview : this.previewMode) === 'intro' ? 'body' : 'intro';
       this.detailOffset = 0;
       return;
     }
@@ -683,17 +696,19 @@ export class Workbench implements Component {
     if (cached && cached.selected === selected && cached.live === live && cached.source === source) return cached;
     const folded = !r.alias && this.folded.has(r.turn.id) && r.hasChildren;
     const kind = r.turn.kind;
-    let glyph = r.fork ? '◇' : '○';
-    let color: TreeInk = r.fork ? 'accent' : 'muted';
-    if (r.alias) glyph = '↳';
-    else if (kind === 'sync') glyph = '≈';
-    else if (kind === 'merge') glyph = '↗';
-    else if (kind === 'aborted') { glyph = '×'; color = 'error'; }
-    if (live) { glyph = '◉'; color = 'success'; }
+    const intro = this.app.cachedIntroduction?.(r.turn.id)?.value;
+    const category = kind === 'review' ? '代码Review' : intro?.category ??
+      (kind === 'sync' ? '代码修改' : kind === 'chat' ? '讨论' : '其他');
+    const [glyph, color] = categoryStyle[category];
+    const brief = summary(intro?.short || intro?.text?.split(/[。！？\n]/)[0] || r.turn.text || kinds[kind]);
+    const short = Array.from(brief);
+    const state = kind === 'aborted' ? this.ink('error', ' × 已中止') :
+      live && this.app.busy ? this.ink('warning', ' ◌ 执行中') : '';
     const label = this.roundLabel(r) + (folded ? ' ▸' : '') + (source ? ' 来源' : '');
-    const body = this.ink('borderMuted', r.prefix) + this.ink(color, glyph) + ' ' +
-      this.ink(live ? 'success' : 'accent', label);
-    return { selected, live, source, body, connector: r.connector, width: -1, column: 0, line: '' };
+    const body = (live ? this.ink('success', '◉ ') : '  ') + this.ink('borderMuted', r.prefix) +
+      '\x1b[' + color + 'm' + glyph + '\x1b[39m ' + this.ink(live ? 'success' : 'accent', label) + state +
+      (r.alias ? ' ↳' : '') + '  ' + (short.length > 24 ? short.slice(0, 23).join('') + '…' : brief);
+    return { selected, live, source, body, connector: '  ' + r.connector, width: -1, column: 0, line: '' };
   }
   private treeBody(width: number, height: number) {
     const { rows, paths } = this.treeData();
@@ -744,11 +759,11 @@ export class Workbench implements Component {
     const detailHeight = split ? paneHeight : Math.max(1, height - listHeight - 2);
     const meta = paths.get(current.pathId);
     this.previewPane = { x: split ? treeWidth + 3 : 0, y: split ? 2 : listHeight + 3, height: detailHeight };
-    const intro = this.previewMode === 'intro' ? this.app.nodeIntroduction?.(current.turn.id) : undefined;
+    const intro = this.previewMode === 'intro' ? this.app.cachedIntroduction?.(current.turn.id) : undefined;
     const status = intro?.pending ? (intro.value ? '更新中' : '正在生成简介…')
       : intro?.error ? '简介生成失败 · I 重试' : '';
     const preview = this.previewMode === 'trace' ? this.evidence(current.turn.id) || '本轮没有执行记录'
-      : intro ? [status, intro.value && clean(intro.value.text), intro.error && clean(intro.error)].filter(Boolean).join('\n')
+      : intro ? [status, intro.value ? clean(intro.value.text) : clean(current.turn.text), intro.error && clean(intro.error)].filter(Boolean).join('\n')
       : this.answerText(current.turn);
     const visible = detailHeight > 1 ? this.clipDetails(preview, previewWidth, detailHeight - 1) : [];
     const more = visible.length > 0 && this.details && (this.details.next <= preview.length ||
@@ -757,8 +772,8 @@ export class Workbench implements Component {
       ? ' · ' + (this.detailOffset ? '↑ ' : '') + (this.detailOffset + 1) + '–' +
         (this.detailOffset + visible.length) + (more ? ' ↓' : ' 行') : '';
     const caption = bold('预览 ' + this.roundLabel(current)) + this.ink('muted', ' · ' +
-      (this.previewMode === 'trace' ? '执行记录' : this.previewMode === 'body' ? '正文'
-        : intro?.value?.category ?? (current.alias ? '分叉起点' : kinds[current.turn.kind])) + range);
+      (this.previewMode === 'trace' ? '执行记录' : this.previewMode === 'body' ? '[原文] · T AI 总结'
+        : intro?.value?.category ?? (current.alias ? '分叉起点' : kinds[current.turn.kind])) + (this.previewMode === 'intro' ? ' · [AI 总结] · T 原文' : '') + range);
     const ref = meta?.ref ?? '';
     const git = ref.replace(/^(qharness\/[0-9a-f]{8})[0-9a-f-]{20,}$/i, '$1…');
     const captionWithRef = git && detailHeight >= 3 && visibleWidth(caption) + visibleWidth(git) + 3 <= previewWidth
@@ -871,8 +886,8 @@ export class Workbench implements Component {
         ' · 工作位置 ' + this.treeData().destination)
       : bold('QHarness  /  ' + titles[this.screen]);
     const hints: Record<Screen, string> = {
-      tree: '↑↓ 选轮次 · PgUp/PgDn 或 [ / ] 翻阅预览 · T 简介/正文/执行记录 · I 重试简介 · Ctrl+R 代码Review · 空格 折叠/展开 · Enter 继续 · F 分叉 · R 改写 · M 来源/目标 · E 来源 · D 草稿 · Tab 返回对话 · Esc 返回 · ←→ 平移 · Q 关闭轮次树',
-      codeReview: 'F8 聚焦差异 · Tab 切换焦点 · [/] 文件 · N/P 变更块 · ↑↓ 选择 · PgUp/PgDn 翻阅 · C 覆盖范围 · R 结构关系 · Ctrl+T 执行记录 · Enter 发送或定位 · Ctrl+X 停止 · Esc 返回树',
+      tree: '↑↓ 选轮次 · PgUp/PgDn 或 [ / ] 翻阅预览 · T 总结/原文 · Ctrl+T 执行记录 · I 重试简介 · Ctrl+R 代码Review · 空格 折叠/展开 · Enter 继续 · F 分叉 · R 改写 · M 来源/目标 · E 来源 · D 草稿 · Tab 返回对话 · Esc 返回 · ←→ 平移 · Q 关闭轮次树',
+      codeReview: this.codeReview?.hints ?? '',
       review: '↑↓ 选择 · 空格 勾选 · I 改写 · E 来源 · C 对照 · V 已采纳 · Enter 审最终提示词 · Esc 树',
       compare: 'PgUp/PgDn 浏览两条路径的证据 · Esc 返回审阅',
       prompt: 'Enter 恢复目标并发送 · Shift+Enter 换行 · Esc 返回逐项审阅',

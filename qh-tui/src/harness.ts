@@ -608,6 +608,9 @@ export class Harness {
   nodeIntroduction(id: string, retry = false) {
     if (this.opts.nodeSummaries) return this.reviewBackground.introduction(this.turn(id), retry);
   }
+  cachedIntroduction(id: string) {
+    if (this.opts.nodeSummaries) return this.reviewBackground.cachedIntroduction(id);
+  }
   reviewReading(id: string): ReviewReading | undefined {
     return this.db.get('review-reading', id);
   }
@@ -617,8 +620,8 @@ export class Harness {
   reviewStructure(review: CodeReview, retry = false) {
     return this.reviewBackground.structure(review, this.turn(review.originalId), retry);
   }
-  reviewAnalysis(review: CodeReview, retry = false) {
-    return this.reviewBackground.analysis(review, this.turn(review.originalId), retry);
+  reviewAnalysis(review: CodeReview, retry = false, file?: string) {
+    return this.reviewBackground.analysis(review, this.turn(review.originalId), retry, file);
   }
   async reviewPatch(originalId: string, file: string) {
     const { before, after } = this.turn(originalId);

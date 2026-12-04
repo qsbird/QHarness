@@ -84,6 +84,29 @@ test('tree returns to the native editor without changing the send target or draf
   assert.deepEqual(calls, []);
 });
 
+test('tree separates category, short progress and current location and remembers the preview mode', async () => {
+  const { app, screen, view, exits } = setup();
+  let requests = 0;
+  app.cachedIntroduction = id => ({ pending: false, value: {
+    category: id === 'a2' ? '测试' : '讨论', short: '验证空模型', text: '模型执行结果已经汇总',
+  } });
+  app.nodeIntroduction = () => { requests++; return undefined; };
+  const selectedLine = () => screen().split('\n').find(row => row.startsWith('›'))!.split(' │ ')[0]!;
+  assert.match(selectedLine(), /◉ .*▲ A1 .*验证空模型/);
+  assert.match(screen(), /模型执行结果已经汇总/);
+  await view.key('t');
+  await view.key('\x1b[B');
+  assert.match(selectedLine(), /○ B1 .*验证空模型/);
+  assert.match(screen(), /\[原文\].*\n[^\n]*回答/);
+  assert.doesNotMatch(screen(), /模型执行结果已经汇总/);
+  await view.key('\x14');
+  assert.match(screen(), /evidence-b2/);
+  await view.key('\x1b');
+  assert.match(screen(), /\[原文\]/);
+  assert.equal(exits.length, 0);
+  assert.equal(requests, 0);
+});
+
 test('the cursor, send destination and Chinese question remain readable across the split-pane breakpoint', async () => {
   const { app, view, paths, calls } = setup();
   paths[1]!.ref = 'qharness/7eac39bc-94f8-432d-b989-78ded027add3';
@@ -98,11 +121,11 @@ test('the cursor, send destination and Chinese question remain readable across t
     assert.ok(rows.every(row => visibleWidth(row) <= width), 'terminal width ' + width);
     assert.match(screen, /发送到\s+A1\b/);
     assert.match(screen, /正文证据/);
-    const source = rows.find(row => /◉ A1\b/.test(row));
+    const source = rows.find(row => /◉ .*○ A1\b/.test(row));
     const cursor = rows.find(row => /› .*B1\b/.test(row));
     assert.ok(source && cursor && source !== cursor, 'independent markers at width ' + width);
-    assert.doesNotMatch(cursor.split(' │ ').at(0)!, /qharness\/|7eac39bc|比较索引/);
-    assert.match(screen, /比较索引/);
+    assert.doesNotMatch(cursor.split(' │ ').at(0)!, /qharness\/|7eac39bc/);
+    assert.match(cursor.split(' │ ')[0]!, /○ B1.*比较索引/);
     const first = rows.findIndex(row => /预览\s+B1\b/.test(row));
     assert.ok(first >= 0, screen);
     const header = rows[first]!;
@@ -128,7 +151,7 @@ test('folds hide descendants without moving the send target and evidence jumps r
   await view.key('\x1b[H');
   await view.key(' ');
   assert.match(screen(), /发送到\s+A1\b/);
-  assert.doesNotMatch(screen(), /◉ A1\b|○ B2\b/);
+  assert.doesNotMatch(screen(), /◉ .*○ A1\b|○ B2\b/);
   await view.key(' ');
   assert.match(screen(), /○ B2\b/);
 
@@ -213,9 +236,10 @@ test('Review shows actual final text and requires a choice when target advances'
   await view.key('e');
   await view.key('\r');
   assert.match(screen(), /answer-b2/);
-  await view.key('t');
+  await view.key('\x14');
   assert.match(screen(), /evidence-b2/);
   assert.deepEqual(calls, []);
+  await view.key('\x1b');
   await view.key('\x1b');
   await view.key('\x1b');
   await view.key(' ');
@@ -270,8 +294,7 @@ test('a long question and tool transcript cannot displace the final answer on th
   app.preview = id => { reads++; return preview(id); };
   assert.match(screen(), /answer-a2/);
   assert.equal(reads, 0);
-  await view.key('t');
-  await view.key('t');
+  await view.key('\x14');
   assert.match(screen(), /evidence-a2/);
   assert.equal(reads, 1);
   await view.key('\x1b[B');

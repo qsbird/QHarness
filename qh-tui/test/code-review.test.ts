@@ -54,7 +54,7 @@ test('code Review freezes the source diff, keeps one leaf through edits, and res
       relations: [], unresolved: [],
     });
     if (prompt.includes('解释这一次')) return analysisGate;
-    return JSON.stringify({ category: '代码修改', text: input.includes('代码Review') ? '审查进展' : '本轮简介' });
+    return JSON.stringify({ category: '代码修改', short: '调整默认数量', text: input.includes('代码Review') ? '审查进展' : '本轮简介' });
   });
   const appendWrite = (value: number, answer: string) => fixture.appendResponses([
     fauxAssistantMessage(fauxToolCall('write', { path: 'sample.ts', content: 'export const number = ' + value + ';\n' }), { stopReason: 'toolUse' }),
@@ -76,7 +76,7 @@ test('code Review freezes the source diff, keeps one leaf through edits, and res
     const draw = () => stripTerminalSequences(view.render(120).join('\n'));
     await view.key('\x1b[A');
     assert.match(draw(), /预览 A1 · 代码修改/);
-    assert.doesNotMatch(draw().split('\n').find(line => /› .*A1\b/.test(line))!.split(' │ ')[0]!, /修改默认数量|本轮简介/);
+    assert.match(draw().split('\n').find(line => /› .*A1\b/.test(line))!.split(' │ ')[0]!, /◆ A1 .*调整默认数量/);
     await view.key(' ');
     assert.match(draw(), /A1 ▸/);
     await view.key('\x12');
@@ -92,7 +92,7 @@ test('code Review freezes the source diff, keeps one leaf through edits, and res
     assert.match(draw(), /\[F5 结构图\]/);
     await view.key('\x1b[18~');
     assert.match(draw(), /\[F5 结构图\]/);
-    releaseAnalysis(JSON.stringify({ overview: '数量调整', notes: [{ text: '默认数量现在为 2', anchor: diffAnchor }] }));
+    releaseAnalysis(JSON.stringify({ overview: '数量调整', notes: [{ text: '默认数量现在为 2', file: 'sample.ts', hunk: 0, first: 0, last: 1 }] }));
     await until(() => !!app!.reviewAnalysis(review).value);
     await view.key('\x1b[18~');
     assert.match(draw(), /\[F7 AI 分析\]/);

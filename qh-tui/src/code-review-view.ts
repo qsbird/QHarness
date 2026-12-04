@@ -1,8 +1,10 @@
-import { matchesKey, replaceControlCharacters, sliceByColumn, stripTerminalSequences, truncateToWidth, wrapTextWithAnsi, type Editor } from '@earendil-works/pi-tui';
+import { decodeKittyPrintable, matchesKey, visibleWidth, replaceControlCharacters, sliceByColumn, stripTerminalSequences, truncateToWidth, wrapTextWithAnsi, type Editor, type TuiMouseEvent } from '@earendil-works/pi-tui';
 import type {
-  AnalysisResult, BackgroundResult, CodeAnchor, CodeReview, ReviewLine, ReviewPatch,
-  ReviewReading, ReviewSymbol, StructureResult,
+  AnalysisResult, BackgroundResult, CodeAnchor, CodeReview, FileReading, ReviewPatch,
+  ReviewReading, StructureResult,
 } from './code-review.js';
+import { annotatedRows, codeLines, displayIndex, patchRows, type DiffRow, type DisplayRow } from './review-diff.js';
+import { classCards, graphLines } from './review-graph.js';
 import type { Position, Turn } from './store.js';
 
 export interface CodeReviewPort {
@@ -11,7 +13,7 @@ export interface CodeReviewPort {
   openCodeReview(id: string, pathId?: string, stop?: boolean): Promise<CodeReview>;
   reviewPatch(id: string, file: string): Promise<ReviewPatch>;
   reviewStructure(review: CodeReview, retry?: boolean): BackgroundResult<StructureResult>;
-  reviewAnalysis(review: CodeReview, retry?: boolean): BackgroundResult<AnalysisResult>;
+  reviewAnalysis(review: CodeReview, retry?: boolean, file?: string): BackgroundResult<AnalysisResult>;
   reviewHistory(id: string): Turn[];
   preview(id: string): { transcript: string };
   reviewReading(id: string): ReviewReading | undefined;
@@ -25,9 +27,6 @@ const singleLine = (text: string) => clean(text).replaceAll('\n', '↵');
 const cursor = (selected: boolean) => selected ? '› ' : '  ';
 const fit = (text: string, width: number) => truncateToWidth(text, width, '', true);
 const adjusted = (index: number, length: number) => Math.max(0, Math.min(index, length - 1));
-const changeColor = (text: string, code: number) => '\x1b[' + code + 'm' + text + '\x1b[39m';
-
-type DiffRow = ReviewLine & { hunk?: number };
 type Panel = 'structure' | 'chat' | 'analysis';
 
 export class CodeReviewView {
@@ -37,6 +36,7 @@ export class CodeReviewView {
   private row = 0;
   private column = 0;
   private rows: DiffRow[] = [];
+  private hunkCount = 0;
   private patchRequest = 0;
   private loading = false;
   private patchError = '';
@@ -44,9 +44,16 @@ export class CodeReviewView {
   private structureIndex = 0;
   private relationshipsVisible = false;
   private areaIndex = 0;
-  private analysisIndex = 0;
-  private analysisOffset = 0;
-  private detailView?: 'coverage' | 'relations';
+  private positions = new Map<string, FileReading>();
+  private subrow = 0;
+  private relationOffset = 0;
+  private picker?: { query: string; index: number };
+  private combined?: { main: AnalysisResult; supplement: AnalysisResult; data: AnalysisResult };
+  private annotated?: { data: AnalysisResult; source: DiffRow[]; width: number; column: number; rows: DisplayRow[] };
+  private graph?: { data: StructureResult; cards: ReturnType<typeof classCards> };
+  private splitWidth = 0;
+  private diffHeight = 0;
+  private detailView?: 'coverage' | 'relations' | 'overview';
   private detailOffset = 0;
   private detailPage = 1;
   private detailLength = 0;
@@ -70,6 +77,7 @@ export class CodeReviewView {
     private exit: () => void,
   ) {
     const saved = app.reviewReading(review.nodeId);
+    this.positions = new Map(Object.entries(saved?.positions ?? {}));
     this.draft = saved?.draft ?? '';
     this.editor.setText(this.draft);
     const file = review.files.findIndex(item => item.path === saved?.file);
@@ -77,7 +85,7 @@ export class CodeReviewView {
   }
 
   get editing() {
-    return this.panel === 'chat' && this.focus === 'panel';
+    return !this.picker && this.panel === 'chat' && this.focus === 'panel';
   }
   get active() {
     const location = this.app.active();
@@ -90,7 +98,9 @@ export class CodeReviewView {
   }
   save() {
     clearTimeout(this.saveTimer);
+    this.remember();
     this.app.saveReviewReading(this.review.nodeId, {
+      positions: Object.fromEntries(this.positions),
       file: this.review.files[this.file]!.path, anchor: this.anchor(), draft: this.draft,
       row: this.row, column: this.column,
     });
@@ -99,11 +109,18 @@ export class CodeReviewView {
     this.closed = true;
     this.save();
   }
+  private remember() {
+    if (this.rows.length && !this.loading) this.positions.set(this.path, { row: this.row, column: this.column, subrow: this.subrow });
+  }
+  private get path() { return this.review.files[this.file]!.path; }
   private async loadFile(index: number, anchor?: CodeAnchor, saved?: ReviewReading) {
     const request = ++this.patchRequest;
+    this.remember();
     this.file = adjusted(index, this.review.files.length);
-    this.row = this.column = 0;
+    this.row = this.column = this.subrow = 0;
+    this.annotated = undefined;
     this.rows = [];
+    this.hunkCount = 0;
     this.pendingAnchor = anchor;
     this.loading = true;
     this.patchError = '';
@@ -112,17 +129,21 @@ export class CodeReviewView {
       const patch = await this.app.reviewPatch(this.review.originalId, this.review.files[this.file]!.path);
       if (request !== this.patchRequest) return;
       this.rows = patchRows(patch);
-      if (saved?.row !== undefined) {
-        this.row = adjusted(saved.row, this.rows.length);
-        this.column = saved.column ?? 0;
+      this.hunkCount = patch.hunks.length;
+      const position = this.positions.get(this.path) ?? (saved?.row !== undefined ? { ...saved, row: saved.row, subrow: 0 } : undefined);
+      if (anchor && !saved) this.setAnchor(anchor);
+      else if (position) {
+        this.row = adjusted(position.row, this.rows.length);
+        this.column = position.column ?? 0;
+        this.subrow = position.subrow ?? 0;
       } else if (anchor) this.setAnchor(anchor);
+      else this.row = Math.max(0, this.rows.findIndex(row => row.index !== undefined && /^[+-]/.test(row.text)));
     } catch (error) {
       if (request === this.patchRequest) this.patchError = clean(String(error));
     } finally {
       if (request === this.patchRequest) {
         this.loading = false;
         this.pendingAnchor = undefined;
-        if (!anchor) this.syncAnalysis();
         this.repaint();
       }
     }
@@ -145,33 +166,49 @@ export class CodeReviewView {
   }
   private setAnchor(anchor: CodeAnchor) {
     const index = this.rows.findIndex(line => line.hunk === anchor.hunk && line[anchor.side] === anchor.start);
-    if (index >= 0) this.row = index;
+    if (index >= 0) { this.row = index; this.subrow = 0; }
   }
-  private syncAnalysis() {
-    if (this.panel !== 'analysis') return;
-    const anchor = this.anchor();
-    const notes = this.app.reviewAnalysis(this.review).value?.notes;
-    const index = closestNote(anchor, notes ?? []);
-    if (index !== this.analysisIndex) this.analysisOffset = 0;
-    this.analysisIndex = index;
+
+  private filesMatching(query: string) {
+    query = query.replaceAll('\\\\', '/').toLowerCase();
+    return this.review.files.filter(item => item.path.toLowerCase().includes(query));
+  }
+  private openFiles() { this.picker = { query: '', index: this.file }; }
+  private fileKey(data: string) {
+    const picker = this.picker!;
+    if (matchesKey(data, 'escape') || matchesKey(data, 'f2')) { this.picker = undefined; return; }
+    const files = this.filesMatching(picker.query);
+    if (matchesKey(data, 'enter')) {
+      const file = files[picker.index];
+      if (file) {
+        this.picker = undefined;
+        if (file.path !== this.path) void this.loadFile(this.review.files.indexOf(file));
+      }
+    } else if (matchesKey(data, 'backspace')) {
+      picker.query = Array.from(picker.query).slice(0, -1).join(''); picker.index = 0;
+    } else if (/^[^\x00-\x1f\x7f-\x9f]+$/u.test(data)) {
+      picker.query += data; picker.index = 0;
+    } else picker.index = move(data, picker.index, files.length, this.diffPage);
   }
 
   async key(data: string) {
+    if (this.picker || !this.editing) data = decodeKittyPrintable(data) ?? data;
+    if (this.picker) { this.fileKey(data); return; }
+    if (matchesKey(data, 'f2')) { this.openFiles(); return; }
     if (this.detailView && matchesKey(data, 'escape')) { this.detailView = undefined; return; }
     if (matchesKey(data, 'escape')) { this.dispose(); this.exit(); return; }
     if (matchesKey(data, 'ctrl+x') && this.active && (this.sending || this.app.busy)) { await this.app.stop(); return; }
-    if (matchesKey(data, 'f8')) { this.focus = 'diff'; return; }
-    if (matchesKey(data, 'tab')) { this.focus = this.focus === 'diff' ? 'panel' : 'diff'; return; }
+    if (matchesKey(data, 'f8')) { this.focus = 'diff'; this.detailView = undefined; return; }
+    if (matchesKey(data, 'tab')) { this.detailView = undefined; this.focus = this.focus === 'diff' ? 'panel' : 'diff'; return; }
     if (matchesKey(data, 'f6')) { this.panel = 'chat'; this.focus = 'panel'; this.detailView = undefined; return; }
     if (matchesKey(data, 'f5') || matchesKey(data, 'f7')) {
       const graph = matchesKey(data, 'f5');
       const state = graph ? this.app.reviewStructure(this.review) : this.app.reviewAnalysis(this.review);
       if (state.value) {
         this.panel = graph ? 'structure' : 'analysis';
-        this.focus = 'panel';
+        this.focus = graph ? 'panel' : 'diff';
         this.detailView = undefined;
         this.message = '';
-        this.syncAnalysis();
       } else if (state.error) {
         if (graph) this.app.reviewStructure(this.review, true);
         else this.app.reviewAnalysis(this.review, true);
@@ -179,7 +216,12 @@ export class CodeReviewView {
       }
       return;
     }
-    if (this.focus === 'panel' && this.panel !== 'chat' && data.toLowerCase() === 'c') {
+    if (!this.editing && (data === '[' || data === ']')) {
+      const index = adjusted(this.file + (data === '[' ? -1 : 1), this.review.files.length);
+      if (index !== this.file) void this.loadFile(index);
+      return;
+    }
+    if (this.panel !== 'chat' && data.toLowerCase() === 'c') {
       this.detailView = this.detailView === 'coverage' ? undefined : 'coverage';
       this.detailOffset = 0;
       return;
@@ -190,63 +232,67 @@ export class CodeReviewView {
       this.detailOffset = 0;
       return;
     }
-    if (this.focus === 'panel' && this.detailView) {
+    if (this.panel === 'analysis' && data.toLowerCase() === 'o') {
+      this.detailView = this.detailView === 'overview' ? undefined : 'overview';
+      this.detailOffset = 0; return;
+    }
+    if (this.detailView) {
+      if (this.detailView === 'coverage' && this.panel === 'analysis' && matchesKey(data, 'enter')) {
+        this.app.reviewAnalysis(this.review, true, this.path);
+        return;
+      }
       this.detailOffset = move(data, this.detailOffset, Math.max(1, this.detailLength - this.detailPage + 1), this.detailPage);
       return;
     }
-    if (this.focus === 'diff') this.diffKey(data);
+    if (this.focus === 'diff' || this.panel === 'analysis') this.diffKey(data);
     else if (this.panel === 'structure') this.structureKey(data);
-    else if (this.panel === 'analysis') this.analysisKey(data);
     else this.chatKey(data);
   }
   private diffKey(data: string) {
-    if (data === '[' || data === ']') {
-      const index = adjusted(this.file + (data === '[' ? -1 : 1), this.review.files.length);
-      if (index !== this.file) void this.loadFile(index);
-      return;
-    }
     if (matchesKey(data, 'enter') && this.patchError) { void this.loadFile(this.file); return; }
     if (matchesKey(data, 'left')) this.column = Math.max(0, this.column - 16);
     if (matchesKey(data, 'right')) this.column += 16;
-    if (data.toLowerCase() === 'n' || data.toLowerCase() === 'p') {
-      const direction = data.toLowerCase() === 'n' ? 1 : -1;
-      for (let index = this.row + direction; this.rows[index]; index += direction) {
-        if (this.rows[index]!.text.startsWith('@@')) { this.row = index; break; }
+    const key = data.toLowerCase();
+    if (key === 'n' || key === 'p') {
+      const direction = key === 'n' ? 1 : -1;
+      const current = this.rows[this.row]?.hunk;
+      for (let i = this.row + direction; this.rows[i]; i += direction) {
+        if (this.rows[i]!.text.startsWith('@@') && this.rows[i]!.hunk !== current) {
+          this.row = i; this.subrow = 0; break;
+        }
       }
-    } else this.row = move(data, this.row, this.rows.length, this.diffPage);
-    this.syncAnalysis();
-  }
-  private structureKey(data: string) {
-    const symbols = this.app.reviewStructure(this.review).value?.symbols ?? [];
-    const areas = groupAreas(symbols);
-    if (matchesKey(data, 'left') || matchesKey(data, 'right')) {
-      this.areaIndex = adjusted(this.areaIndex + (matchesKey(data, 'left') ? -1 : 1), areas.length);
-      this.structureIndex = 0;
-      this.relationshipsVisible = true;
-    }
-    const area = areas[this.areaIndex]?.symbols ?? [];
-    const index = move(data, this.structureIndex, area.length, this.diffPage);
-    if (index !== this.structureIndex) this.relationshipsVisible = true;
-    this.structureIndex = index;
-    const symbol = area[this.structureIndex];
-    if (matchesKey(data, 'enter') && symbol) {
-      this.relationshipsVisible = true;
-      this.jump(symbol.anchor);
-    }
-  }
-  private analysisKey(data: string) {
-    const notes = this.app.reviewAnalysis(this.review).value?.notes ?? [];
-    if (matchesKey(data, 'pageUp') || matchesKey(data, 'pageDown')) {
-      this.analysisOffset = move(data, this.analysisOffset, Math.max(1, this.detailLength - this.detailPage + 1), this.detailPage);
       return;
     }
-    if (!(['up', 'down', 'home', 'end', 'enter'] as const).some(key => matchesKey(data, key))) return;
-    const index = this.analysisIndex < 0 && !matchesKey(data, 'end')
-      ? 0 : move(data, this.analysisIndex, notes.length, 1);
-    if (index !== this.analysisIndex || matchesKey(data, 'enter')) {
-      const note = notes[index];
-      if (note) { this.analysisIndex = index; this.analysisOffset = 0; this.jump(note.anchor); }
+    const display = this.panel === 'analysis' ? this.annotated?.rows : undefined;
+    const index = display ? displayIndex(display, this.row, this.subrow) : this.row;
+    const length = display?.length ?? this.rows.length;
+    const next = key === 'j' || key === 'k' ? adjusted(index + (key === 'j' ? 3 : -3), length)
+      : move(data, index, length, Math.max(1, Math.floor(this.diffPage / 2)));
+    if (next !== index) {
+      this.row = display?.[next]?.source ?? next;
+      this.subrow = display?.[next]?.subrow ?? 0;
     }
+  }
+
+  private cards(data: StructureResult) {
+    if (this.graph?.data !== data) this.graph = { data, cards: classCards(data.symbols) };
+    return this.graph.cards;
+  }
+  private structureKey(data: string) {
+    const graph = this.app.reviewStructure(this.review).value;
+    if (!graph) return;
+    const cards = this.cards(graph);
+    if (data.toLowerCase() === 'e') { this.relationshipsVisible = true; this.relationOffset++; return; }
+    this.relationOffset = 0;
+    if (matchesKey(data, 'left') || matchesKey(data, 'right')) {
+      this.areaIndex = adjusted(this.areaIndex + (matchesKey(data, 'left') ? -1 : 1), cards.length);
+      this.structureIndex = 0; this.relationshipsVisible = true;
+    }
+    const members = cards[this.areaIndex]?.members ?? [];
+    if (matchesKey(data, 'up') || matchesKey(data, 'down')) this.relationshipsVisible = true;
+    this.structureIndex = move(data, this.structureIndex, members.length, this.diffPage);
+    const symbol = members[this.structureIndex];
+    if (matchesKey(data, 'enter') && symbol) { this.relationshipsVisible = true; this.jump(symbol.anchor); }
   }
   private chatKey(data: string) {
     if (matchesKey(data, 'ctrl+t')) { this.chatTrace = !this.chatTrace; this.chatOffset = 0; return; }
@@ -298,6 +344,15 @@ export class CodeReviewView {
     const diffHeight = wide ? height : Math.max(1, Math.floor((height - 1) * 0.45));
     const rightWidth = wide ? width - leftWidth - 3 : width;
     const panelHeight = wide ? height : Math.max(1, height - diffHeight - 1);
+    this.splitWidth = leftWidth;
+    this.diffHeight = diffHeight;
+    if (this.picker) return this.fileList(width, height);
+    if (this.panel === 'analysis' && (!this.detailView || this.detailView === 'overview')) {
+      const state = this.app.reviewAnalysis(this.review, false, this.path);
+      const main = this.app.reviewAnalysis(this.review).value;
+      const data = main && state.value ? this.withSupplement(main, state.value) : main ?? state.value;
+      if (data) return this.analysisBody(data, width, height, leftWidth, rightWidth, wide);
+    }
     const left = this.diffBody(leftWidth, diffHeight);
     const right = this.panelBody(rightWidth, panelHeight);
     if (!wide) return [...left, '─'.repeat(width), ...right].slice(0, height);
@@ -305,27 +360,73 @@ export class CodeReviewView {
   }
 
   private diffBody(width: number, height: number) {
-    const file = this.review.files[this.file]!;
-    const heading = cursor(this.focus === 'diff') + singleLine(file.path) + '  ' + (this.file + 1) + '/' + this.review.files.length;
+    const heading = this.fileTitle(width);
     this.diffPage = Math.max(1, height - 1);
-    const number = (value?: number) => (value?.toString() ?? '').padStart(5);
-    const lines = this.rows.slice(this.row, this.row + this.diffPage).map(line => {
-      const text = sliceByColumn(clean(line.text).replaceAll('\t', '    '), this.column, Math.max(1, width - 12));
-      const code = line.hunk !== undefined && line.text.startsWith('+') ? 32
-        : line.hunk !== undefined && line.text.startsWith('-') ? 31 : line.text.startsWith('@@') ? 36 : 39;
-      return code === 39 && line.hunk === undefined ? sliceByColumn(clean(line.text), this.column, width)
-        : number(line.old) + ' ' + number(line.new) + ' ' + changeColor(text, code);
-    });
+    const lines = this.rows.slice(this.row, this.row + this.diffPage).map(row => codeLines(row, width, this.column, false)[0]!);
     const placeholder = this.loading ? '正在读取原始差异…'
       : this.patchError ? this.patchError + ' · Enter 重试' : '仅元数据变化或无文本差异';
     return [heading, ...(lines.length ? lines : [placeholder])].slice(0, height);
+  }
+  private withSupplement(main: AnalysisResult, supplement: AnalysisResult) {
+    if (this.combined?.main === main && this.combined.supplement === supplement) return this.combined.data;
+    const key = (s: { file: string; hunk?: number }) => JSON.stringify([s.file, s.hunk]);
+    const replaced = new Set(supplement.coverage.included.map(key));
+    const existing = new Set(main.coverage.included.map(key));
+    const coverage = {
+      fileCount: main.coverage.fileCount,
+      included: [...main.coverage.included.filter(item => !replaced.has(key(item))), ...supplement.coverage.included],
+      omitted: [...main.coverage.omitted.filter(item => item.file !== this.path),
+        ...supplement.coverage.omitted.filter(item => !existing.has(key(item)))],
+    };
+    const data = { overview: main.overview, coverage,
+      notes: [...main.notes.filter(note => !replaced.has(key(note))), ...supplement.notes] };
+    this.combined = { main, supplement, data };
+    return data;
+  }
+  private fileTitle(width: number) {
+    const block = this.rows[this.row]?.hunk;
+    const count = this.hunkCount;
+    const prefix = 'F2 文件 ' + (this.file + 1) + '/' + this.review.files.length + ' ';
+    const suffix = count ? '  块 ' + (block === undefined ? '–' : block + 1) + '/' + count : '';
+    const name = singleLine(this.path.split('/').pop()!);
+    return prefix + truncateToWidth(name, Math.max(1, width - visibleWidth(prefix) - visibleWidth(suffix))) + suffix;
+  }
+  private fileList(width: number, height: number) {
+    const picker = this.picker!, files = this.filesMatching(picker.query);
+    const selected = files[picker.index];
+    const full = selected ? wrapTextWithAnsi(singleLine(selected.path), width) : [];
+    const room = Math.max(1, height - 2 - Math.min(full.length, Math.floor(height / 3)));
+    const top = Math.max(0, Math.min(files.length - room, picker.index - Math.floor(room / 2)));
+    return ['F2 变更文件 · 输入路径筛选　↑↓ 选择　Enter 打开　Esc 返回', '筛选 › ' + picker.query,
+      ...files.slice(top, top + room).map((item, i) => {
+        const change = /^0+$/.test(item.oldMode) ? 'A' : /^0+$/.test(item.mode) ? 'D' : 'M';
+        return fit(cursor(i + top === picker.index) + (item.path === this.path ? '● ' : '  ') + change + ' ' + singleLine(item.path), width);
+      }), ...(files.length ? full : ['没有匹配的文件'])].slice(0, height);
+  }
+  mouse(event: TuiMouseEvent) {
+    if (this.picker || this.detailView || event.y < 1) return false;
+    if (event.type === 'click' && event.y === 1 && event.x < this.splitWidth) { this.openFiles(); return true; }
+    if (event.type !== 'wheel' || !event.wheelDelta ||
+        (this.panel !== 'analysis' && (event.x >= this.splitWidth || event.y > this.diffHeight))) return false;
+    this.diffKey(event.wheelDelta > 0 ? 'j' : 'k');
+    return true;
+  }
+  get hints() {
+    if (this.picker) return '↑↓ 选择 · 输入路径筛选 · Enter 打开 · Esc 取消';
+    if (this.detailView) return '↑↓ 滚动 · PgUp/PgDn 翻页 · Esc 返回' +
+      (this.panel === 'analysis' && this.detailView === 'coverage' ? ' · Enter 补析当前文件' : '');
+    if (this.editing) return 'F2 文件 · F5 结构图 · F7 AI 分析 · F8 聚焦差异 · Enter 发送 · Ctrl+T 执行记录 · Ctrl+X 停止 · Esc 返回树';
+    if (this.panel === 'structure' && this.focus === 'panel')
+      return 'F2 文件 · ←→ 类框 · ↑↓ 成员 · Enter 定位 · E 切换关系 · R 详情 · C 覆盖 · F8 聚焦差异 · Esc 返回树';
+    return 'F2 文件 · [/] 换文件 · ↑↓ 单行 · J/K 三行 · PgUp/PgDn 半屏 · N/P 变更块 · ←→ 平移 · F6 对话' +
+      (this.panel === 'analysis' ? ' · O 概要 · C 覆盖' : '') + ' · Esc 返回树';
   }
   private panelBody(width: number, height: number) {
     const graph = this.app.reviewStructure(this.review);
     const analysis = this.app.reviewAnalysis(this.review);
     const tab = (panel: Panel, label: string, state?: BackgroundResult<unknown>) =>
       (this.panel === panel ? '[' + label + ']' : label) +
-      (state?.pending ? ' 分析中' : state?.error ? ' 失败↻' : '');
+      (state?.pending ? ' 分析中' : state?.error ? ' 失败↻' : state?.value ? ' 就绪' : '');
     const tabs = [tab('structure', 'F5 结构图', graph), tab('chat', 'F6 对话'), tab('analysis', 'F7 AI 分析', analysis)];
     const heading = wrapTextWithAnsi(cursor(this.focus === 'panel') + tabs.join('   '), width);
     const notices = this.message
@@ -337,7 +438,7 @@ export class CodeReviewView {
       : this.detailView === 'coverage' ? this.coverageBody(
           (this.panel === 'structure' ? graph.value : analysis.value)?.coverage, width, room)
       : this.panel === 'structure' && graph.value ? this.structureBody(graph.value, width, room)
-      : this.panel === 'analysis' && analysis.value ? this.analysisBody(analysis.value, width, room) : [];
+      : [];
     return [...heading, ...content].slice(0, height);
   }
   private chatBody(width: number, room: number) {
@@ -362,79 +463,68 @@ export class CodeReviewView {
   }
   private structureBody(data: StructureResult, width: number, room: number) {
     if (!room) return [];
-    const areas = groupAreas(data.symbols);
-    const selected = areas[this.areaIndex]?.symbols[this.structureIndex];
+    const cards = this.cards(data);
+    const selected = cards[this.areaIndex]?.members[this.structureIndex];
     const links = data.relations.filter(edge => edge.from === selected?.id || edge.to === selected?.id);
-    const coverage = coverageLine(data.coverage);
-    const detail = this.relationshipsVisible ? links.map(edge => {
-      const outgoing = edge.from === selected?.id;
-      const name = data.symbols.find(symbol => symbol.id === (outgoing ? edge.to : edge.from))?.name;
-      return (outgoing ? '→ ' : '← ') + clean(edge.kind) + ' · ' + clean(name ?? '') + ' · AI 推断 · ' +
-        clean(edge.detail) + ' · ' + clean(edge.anchor.file) + ':' + edge.anchor.start;
-    }) : [];
-    if (data.unresolved.length) detail.push('未解析 · ' + data.unresolved.map(clean).join('、'));
-    if (this.detailView === 'relations')
-      return this.detailBody(['关系 · ' + clean(selected?.name ?? ''), ...(detail.length ? detail : ['无可定位的直接关系'])], width, room);
-    const showDetail = detail.flatMap(line => wrapTextWithAnsi(line, width)).slice(0, Math.floor(room / 3));
-    const height = Math.max(1, room - 1 - showDetail.length);
-    const columns = width >= 72 ? areas : [areas[this.areaIndex]].filter(area => area !== undefined);
-    const columnWidth = Math.max(1, Math.floor((width - (columns.length - 1) * 2) / Math.max(1, columns.length)));
-    const bodies = columns.map(area => {
-      const active = area === areas[this.areaIndex];
-      const index = active ? this.structureIndex : 0;
-      const first = Math.max(0, index - Math.floor((height - 1) / 4));
-      const lines = area.symbols.slice(first).flatMap((symbol, i, all) => [
-        ...(i === 0 || all[i - 1]?.group !== symbol.group ? [singleLine(symbol.group)] : []),
-        cursor(active && first + i === index) + symbol.change + ' ' + singleLine(symbol.name),
-        '    ' + singleLine(symbol.purpose),
-      ]);
-      return [singleLine(area.name), ...lines].slice(0, height);
-    });
-    const body = Array.from({ length: Math.max(0, ...bodies.map(lines => lines.length)) }, (_, i) =>
-      bodies.map(lines => fit(lines[i] ?? '', columnWidth)).join('  '));
-    if (!body.length) body.push('没有可定位的定义 · 可继续浏览左侧文件和变更块');
-    return [coverage, ...body, ...showDetail].slice(0, room);
+    if (this.detailView === 'relations') {
+      const names = new Map(data.symbols.map(symbol => [symbol.id, symbol.name]));
+      return this.detailBody([selected?.name ?? '无成员', selected?.purpose ?? '',
+        selected ? selected.anchor.file + ':' + selected.anchor.start : '', ...links.map(edge =>
+          (names.get(edge.from) ?? edge.from) + ' → ' + (names.get(edge.to) ?? edge.to) + ' · ' + edge.kind +
+          (edge.confirmed ? ' · 源码' : ' · 推断') + ' · ' + edge.detail + ' · ' + edge.anchor.file + ':' + edge.anchor.start)],
+        width, room);
+    }
+    const caption = coverageLine(data.coverage) + ' · 未解析 ' + data.unresolved.length +
+      (this.relationshipsVisible && links.length ? ' · E 关系 ' + (this.relationOffset % links.length + 1) + '/' + links.length : '');
+    return [caption, ...graphLines(data, cards, this.areaIndex, this.structureIndex, this.relationshipsVisible, width, Math.max(0, room - 1), this.relationOffset)];
   }
-  private analysisBody(data: AnalysisResult, width: number, room: number) {
-    if (!room) return [];
-    const overview = wrapTextWithAnsi(clean(data.overview), width).slice(0, Math.max(1, Math.floor(room / 3)));
-    const coverage = coverageLine(data.coverage);
-    const start = Math.max(0, this.analysisIndex);
-    const lines = data.notes.slice(start).flatMap((note, index) => wrapTextWithAnsi(
-      cursor(start + index === this.analysisIndex) + clean(note.anchor.file) + ':' +
-      (note.anchor.side === 'old' ? '旧' : '新') + note.anchor.start + '\n' + clean(note.text), width));
-    const unmatched = this.analysisIndex < 0 ? ['当前变更位置没有对应说明'] : [];
-    const heading = [coverage, ...overview, ...unmatched];
-    this.detailPage = Math.max(1, room - heading.length);
-    this.detailLength = lines.length;
-    this.analysisOffset = adjusted(this.analysisOffset, Math.max(1, lines.length - this.detailPage + 1));
-    return [...heading, ...lines.slice(this.analysisOffset, this.analysisOffset + this.detailPage)].slice(0, room);
+  private analysisBody(data: AnalysisResult, width: number, height: number, left: number, right: number, wide: boolean) {
+    if (this.annotated?.source !== this.rows || this.annotated.data !== data ||
+        this.annotated.width !== width || this.annotated.column !== this.column) {
+      this.annotated = { source: this.rows, data, width, column: this.column,
+        rows: annotatedRows(this.rows, this.path, data, left, right, this.column, !wide) };
+    }
+    const rows = this.annotated.rows;
+    const top = displayIndex(rows, this.row, this.subrow);
+    const graph = this.app.reviewStructure(this.review);
+    const header = '[F7 AI 分析] · O 概要 · C 覆盖 · F5 ' + (graph.pending ? '分析中' : graph.error ? '失败' : '就绪') + ' · F6 对话';
+    const title = wide ? fit(this.fileTitle(left), left) + ' │ ' + header : this.fileTitle(width) + ' · [F7 AI 分析]';
+    const overview = this.detailView === 'overview' ?
+      this.detailBody([this.app.reviewAnalysis(this.review).value?.overview ?? data.overview], width, Math.max(1, height - 2)) : [];
+    this.diffPage = Math.max(1, height - 1 - overview.length);
+    const body = rows.slice(top, top + this.diffPage).map((line, i) => wide ? fit(line.code, left) + ' │ ' +
+      fit(line.note || (!i && line.continuation ? line.continuation : ''), right) : line.code);
+    if (!body.length) body.push(this.loading ? '正在读取原始差异…' : this.patchError ? this.patchError + ' · Enter 重试' : '文件级变化 · 无文本变更块');
+    return [title, ...overview, ...body].slice(0, height);
   }
   private coverageBody(coverage: StructureResult['coverage'] | undefined, width: number, room: number) {
     if (!coverage) return [];
     const included = coverage.included.map(item => clean(item.file) + ' · 块 ' + (item.hunk + 1) + ' · 已纳入');
     const omitted = coverage.omitted.map(item => clean(item.file) +
       (item.hunk === undefined ? '' : ' · 块 ' + (item.hunk + 1)) + ' · ' + item.reason);
-    return this.detailBody([coverageLine(coverage), ...omitted, ...included], width, room);
+    const extra: string[] = [];
+    if (this.panel === 'structure') {
+      const value = this.app.reviewStructure(this.review).value;
+      const found = new Set(value?.symbols.map(symbol => symbol.anchor.file));
+      for (const file of new Set(coverage.included.map(item => item.file)))
+        if (!found.has(file)) extra.push(clean(file) + ' · 未提取到可定位定义');
+      extra.push(...(value?.unresolved ?? []).map(item => '未解析 · ' + clean(item)));
+    } else {
+      const state = this.app.reviewAnalysis(this.review, false, this.path);
+      extra.push('Enter 补析当前文件 · ' + singleLine(this.path),
+        state.pending ? '补析中…' : state.error ? clean(state.error) + ' · Enter 重试' :
+          state.value ? coverageLine(state.value.coverage) + ' · 当前文件补析完成' : '');
+      for (const item of state.value?.coverage.omitted ?? []) extra.push(singleLine(item.file) + ' · ' + item.reason);
+    }
+    return this.detailBody([coverageLine(coverage), ...extra.filter(Boolean), ...omitted, ...included], width, room);
   }
   private detailBody(entries: string[], width: number, room: number) {
-    const rows = entries.flatMap(line => wrapTextWithAnsi(line, width));
+    const rows = entries.flatMap(line => wrapTextWithAnsi(clean(line), width));
     this.detailPage = Math.max(1, room);
     this.detailLength = rows.length;
     this.detailOffset = adjusted(this.detailOffset, Math.max(1, rows.length - this.detailPage + 1));
     return rows.slice(this.detailOffset, this.detailOffset + this.detailPage);
   }
-}
-
-function patchRows(patch: ReviewPatch): DiffRow[] {
-  return [
-    ...patch.headers.map(text => ({ text })),
-    ...patch.hunks.flatMap((hunk, index) => [
-      { text: hunk.header, hunk: index },
-      ...hunk.lines.map(line => ({ ...line, hunk: index })),
-      ...(hunk.followingHeaders ?? []).map(text => ({ text })),
-    ]),
-  ];
 }
 
 function move(data: string, index: number, length: number, page: number) {
@@ -445,34 +535,6 @@ function move(data: string, index: number, length: number, page: number) {
   if (matchesKey(data, 'home')) return 0;
   if (matchesKey(data, 'end')) return adjusted(length - 1, length);
   return index;
-}
-
-function closestNote(anchor: CodeAnchor | undefined, notes: AnalysisResult['notes']) {
-  if (!anchor) return -1;
-  let found = -1, span = Infinity;
-  for (const [index, note] of notes.entries()) {
-    const target = note.anchor;
-    if (target.file !== anchor.file || target.hunk !== anchor.hunk || target.side !== anchor.side ||
-        target.start > anchor.start || target.end < anchor.start || target.end - target.start >= span) continue;
-    found = index;
-    span = target.end - target.start;
-  }
-  return found;
-}
-
-function groupAreas(symbols: ReviewSymbol[]) {
-  const areas = new Map<string, ReviewSymbol[]>();
-  for (const symbol of symbols) {
-    const top = symbol.anchor.file.includes('/') ? symbol.anchor.file.split('/')[0]! : '项目根目录';
-    const name = areas.has(top) || areas.size < 2 ? top : '其他目录';
-    let group = areas.get(name);
-    if (!group) areas.set(name, group = []);
-    group.push(symbol);
-  }
-  return [...areas].map(([name, list]) => ({
-    name,
-    symbols: list.toSorted((a, b) => a.group.localeCompare(b.group)),
-  }));
 }
 
 function coverageLine(coverage: StructureResult['coverage']) {

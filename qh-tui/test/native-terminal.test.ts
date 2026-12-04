@@ -237,8 +237,7 @@ test('Pi editor opens the tree with Tab or either command, preserves its draft a
     terminal.output = '';
     terminal.key('\x1b[5~');
     await terminal.until(() => terminal.output.includes('FINAL-00'), 'Page Up did not return to the first answer line');
-    terminal.key('t');
-    terminal.key('t');
+    terminal.key('\x14');
     await terminal.until(() => terminal.output.includes('[read] A8-FILES'), 'Tool evidence missing from the execution record');
     assert.equal(app.active().turnId, turn.id);
     terminal.key('\t');
