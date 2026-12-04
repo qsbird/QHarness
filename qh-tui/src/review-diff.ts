@@ -60,7 +60,14 @@ export function annotatedRows(rows: DiffRow[], file: string, data: AnalysisResul
         end++;
       }
     }
-    if (!hasHunks && first === 0) reason = '文件级变化 · ' + (omitted.get(undefined) ?? '无文本变更块');
+    if (!hasHunks && first === 0) {
+      const header = rows.map(item => item.text).join('\n');
+      const type = /Binary files |GIT binary patch/.test(header) ? '二进制内容变更'
+        : /old mode .*\nnew mode /.test(header) ? '文件权限或类型变更'
+        : /new file mode /.test(header) ? '新增文件，无文本变更块'
+        : /deleted file mode /.test(header) ? '删除文件，无文本变更块' : '无文本变更块';
+      reason = '文件级变化 · ' + type;
+    }
     const explanation = plain(span?.text ?? reason);
     const notes = explanation ? wrapTextWithAnsi('▏' + explanation, Math.max(1, right)) : [];
     const start = result.length;
@@ -76,7 +83,7 @@ export function annotatedRows(rows: DiffRow[], file: string, data: AnalysisResul
       }
     }
     if (explanation && !inline) {
-      const label = '续 · ' + explanation.replace(/\s+/g, ' ');
+      const label = '续 · ' + (span?.subject ? plain(span.subject) + ' · ' : '') + explanation.replace(/\s+/g, ' ');
       for (let i = start + notes.length; i < result.length; i++) result[i]!.continuation = label;
     }
     first = end + 1;

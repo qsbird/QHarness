@@ -46,15 +46,21 @@ test('code Review freezes the source diff, keeps one leaf through edits, and res
     pi: { modelRuntime, model: fixture.getModel(), settingsManager, agentDir: path.join(home, 'pi'), tools: ['write'] },
   };
   const diffAnchor = { file: 'sample.ts', hunk: 0, side: 'new', start: 1, end: 1 } as const;
+  let introPhase: 'initial' | 'interrupt' | 'resume' = 'initial';
   let releaseAnalysis!: (value: string) => void;
   const analysisGate = new Promise<string>(resolve => { releaseAnalysis = resolve; });
-  const extraction = t.mock.method(PiDriver.prototype, 'completeExtraction', async (prompt: string, input: string) => {
+  const extraction = t.mock.method(PiDriver.prototype, 'completeExtraction', async (prompt: string, input: string, signal: AbortSignal) => {
     if (prompt.includes('提取代码结构')) return JSON.stringify({
       symbols: [{ id: 'number', group: 'sample.ts', name: 'number', purpose: '提供默认数量', change: 'M', anchor: diffAnchor }],
       relations: [], unresolved: [],
     });
     if (prompt.includes('解释这一次')) return analysisGate;
-    return JSON.stringify({ category: '代码修改', short: '调整默认数量', text: input.includes('代码Review') ? '审查进展' : '本轮简介' });
+    if (input.includes('代码Review') && introPhase === 'interrupt') {
+      signal.throwIfAborted();
+      return new Promise<string>((_, reject) => signal.addEventListener('abort', () => reject(Error('interrupted')), { once: true }));
+    }
+    const progress = introPhase === 'resume' ? '恢复生成的审查进展' : '审查进展';
+    return JSON.stringify({ category: '代码修改', short: '调整默认数量', text: input.includes('代码Review') ? progress : '本轮简介' });
   });
   const appendWrite = (value: number, answer: string) => fixture.appendResponses([
     fauxAssistantMessage(fauxToolCall('write', { path: 'sample.ts', content: 'export const number = ' + value + ';\n' }), { stopReason: 'toolUse' }),
@@ -108,6 +114,7 @@ test('code Review freezes the source diff, keeps one leaf through edits, and res
     writeFileSync(path.join(cwd, '.gitattributes'), 'sample.ts -diff\n');
     writeFileSync(file, 'export const number = 5;\n');
     fixture.appendResponses([fauxAssistantMessage('手工修改已同步')]);
+    introPhase = 'interrupt';
     await app.syncWorkspace();
     assert.equal(app.reviewHistory(review.nodeId).length, 3);
     assert.equal(app.active().turnId, review.nodeId);
@@ -128,7 +135,9 @@ test('code Review freezes the source diff, keeps one leaf through edits, and res
     assert.equal(readFileSync(file, 'utf8'), 'export const number = 3;\n');
     off();
     await app.close();
+    introPhase = 'resume';
     app = await Harness.open(cwd, options);
+    await until(() => app!.cachedIntroduction(review.nodeId)?.value?.text === '恢复生成的审查进展');
     const reopened = await app.openCodeReview(review.nodeId, review.pathId);
     assert.deepEqual(reopened, review);
     assert.equal(readFileSync(file, 'utf8'), 'export const number = 5;\n');

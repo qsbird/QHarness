@@ -286,7 +286,11 @@ export class Workspace {
       // The path and OID came from the same pinned file inventory.
       const text = this.smallText(mode, this.fileBlob(snapshot, file.path));
       const start = Math.max(1, line - 12);
-      return text === null ? undefined : { start, lines: text.split("\n").slice(start - 1, line + 12) };
+      if (text === null) return undefined;
+      const lines = text.split("\n").slice(start - 1, line + 12);
+      const calls = /\.(?:c|cc|cpp|cxx|h|hpp|hh|hxx)$/i.test(file.path)
+        ? qualifiedCalls(text, start, lines.length) : [];
+      return { start, lines, calls };
     };
     return { old: excerpt(before, file.oldMode, file.oldOid, old), new: excerpt(after, file.mode, file.oid, next) };
   }
@@ -319,4 +323,20 @@ export class Workspace {
     }
     return lines.join("\n");
   }
+}
+
+/** Conservative C++ source witnesses for standalone qualified calls. The whole
+ * snapshot is scanned so a comment or raw string can begin before the excerpt. */
+export function qualifiedCalls(source: string, first: number, count: number) {
+  const calls: { line: number; target: string }[] = [];
+  // Backslash-newline splicing changes token boundaries before comment removal.
+  if (/\\\r?\n/.test(source)) return calls;
+  const literals = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|R"([^ ()\\\t\r\n]{0,16})\([\s\S]*?\)\1"|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'/g;
+  const code = source.replace(literals, token => token.replace(/[^\n]/g, ' '));
+  const lines = code.split('\n', first + count - 1);
+  for (let i = first - 1; i < lines.length; i++) {
+    const call = /^\s*(?:return\s+)?(?:::)?([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)\s*\([^;]*\)\s*;\s*$/.exec(lines[i]!);
+    if (call) calls.push({ line: i + 1, target: call[1]! });
+  }
+  return calls;
 }

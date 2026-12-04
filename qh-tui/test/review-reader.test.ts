@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Editor, ProcessTerminal, TuiAltScreen, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui';
+import { qualifiedCalls } from '../src/workspace.js';
 import { editorTheme } from '../src/tui.js';
 import { CodeReviewView, type CodeReviewPort } from '../src/code-review-view.js';
 import { parsePatch, parseReviewResult, type AnalysisResult, type ReviewReading, type StructureResult } from '../src/code-review.js';
@@ -37,7 +38,25 @@ test('duplicates, overlap, missing rows and out-of-range replies leave each chan
     note(3, 4, '重叠'), note(5, 99, '越界')]);
   for (const i of [0, 2, 3, 5]) assert.equal(result.notes.filter(n => n.first <= i && n.last >= i).length, 1);
   assert.match(result.notes.find(n => n.first === 2)!.text, /重叠/);
-  assert.match(result.notes.find(n => n.first === 5)!.text, /缺少/);
+  assert.match(result.notes.find(n => n.first === 5)!.text, /越界/);
+});
+
+test('F5 source evidence excludes strings and comments that begin before the excerpt', () => {
+  const source = [
+    '/*', 'Widget::make();', '*/', 'log("Widget::make()");', '// Widget::make();',
+    'auto raw = R"tag(', 'Widget::make();', ')tag";', '  return ns::Widget::make();',
+  ].join('\n');
+  assert.deepEqual(qualifiedCalls(source, 2, 8), [{ line: 9, target: 'ns::Widget::make' }]);
+});
+
+test('file-level explanations distinguish binary and permission diffs', () => {
+  for (const [headers, reason] of [
+    ['Binary files a/a and b/a differ', '二进制内容变更'],
+    ['old mode 100644\nnew mode 100755', '文件权限或类型变更'],
+  ]) {
+    const rows = patchRows(parsePatch(headers));
+    assert.match(annotatedRows(rows, 'a', analysis([]), 48, 48, 0, false)[0]!.note, new RegExp(reason));
+  }
 });
 
 test('class cards keep members inside frames, reveal directional routes and fit narrow terminals', () => {
@@ -58,6 +77,7 @@ test('class cards keep members inside frames, reveal directional routes and fit 
   assert.match(routes.join('\n'), /[▶◀]/);
   assert.ok(routes.every(line => visibleWidth(line) <= 72));
   assert.match(graphLines(data, cards, 1, 0, false, 26, 9).join('\n'), new RegExp(cards[1]!.name));
+  assert.match(graphLines(data, cards, 1, 0, true, 26, 9).join('\n'), /屏外/);
 });
 
 test('keyboard reader restores per-file positions, F6 draft, F7 alignment and half-page scrolling', async () => {
@@ -89,7 +109,7 @@ test('keyboard reader restores per-file positions, F6 draft, F7 alignment and ha
   for (const [code, note] of [['CONST', '去除常量'], ['oldFn', '替换函数'], ['removedFn', '删除函数']])
     assert.ok(initial.split('\n').some(line => line.includes(code!) && line.includes(note!)));
   await keys('j'); assert.match(draw().split('\n')[1]!, /newFn.*续/);
-  await keys(f8, f2, 'part12', '\r');
+  await keys(f8, f2, 'src\\part12', '\r');
   assert.match(draw(), /12\/14.*part12/);
   await keys(f2, '05', '\r'); assert.match(draw().split('\n')[1]!, /newFn.*续/);
   draw(128, 7);

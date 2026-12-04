@@ -761,7 +761,7 @@ export class Workbench implements Component {
     this.previewPane = { x: split ? treeWidth + 3 : 0, y: split ? 2 : listHeight + 3, height: detailHeight };
     const intro = this.previewMode === 'intro' ? this.app.cachedIntroduction?.(current.turn.id) : undefined;
     const status = intro?.pending ? (intro.value ? '更新中' : '正在生成简介…')
-      : intro?.error ? '简介生成失败 · I 重试' : '';
+      : intro?.error ? '简介生成失败 · I 重试' : intro && !intro.value ? '暂无 AI 总结 · I 生成' : '';
     const preview = this.previewMode === 'trace' ? this.evidence(current.turn.id) || '本轮没有执行记录'
       : intro ? [status, intro.value ? clean(intro.value.text) : clean(current.turn.text), intro.error && clean(intro.error)].filter(Boolean).join('\n')
       : this.answerText(current.turn);

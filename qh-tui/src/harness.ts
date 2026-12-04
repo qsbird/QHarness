@@ -142,6 +142,12 @@ export class Harness {
           throw Error('工具已停止：Git 分支与本轮发送目标不一致或本轮已被中止');
       });
       await app.startup();
+      if (opts.nodeSummaries) {
+        for (const id of db.list<string>('pending-introductions')) {
+          const state = app.nodeIntroduction(id);
+          if (state?.value && !state.pending && !state.error) db.del('pending-introductions', id);
+        }
+      }
       if (app.issue()) {
         // Navigation and workspace writes must wait for recovery. Model settings
         // can already be shown for the active position rather than Pi's last leaf.
@@ -402,7 +408,7 @@ export class Harness {
         this.set('project', { root: this.ws.root, schema: 1 });
         this.set('piFile', this.pi.file);
         this.db.put('paths', pathId, p);
-        this.db.put('turns', id, root);
+        this.saveTurn(root);
         this.set('active', dbPos(p, root));
       });
       await this.restoreOpeningCursor();
@@ -605,6 +611,10 @@ export class Harness {
   reviewHistory(id: string) {
     return this.db.list<Turn>('review-activity/' + id);
   }
+  private saveTurn(turn: Turn) {
+    this.db.put('turns', turn.id, turn);
+    if (this.opts.nodeSummaries) this.db.put('pending-introductions', turn.id, turn.id);
+  }
   nodeIntroduction(id: string, retry = false) {
     if (this.opts.nodeSummaries) return this.reviewBackground.introduction(this.turn(id), retry);
   }
@@ -796,7 +806,7 @@ export class Harness {
         this.db.put('review-activity/' + node.id, t.id, t);
         this.db.del('pi-cursors', positionKey(a));
       }
-      this.db.put('turns', updated.id, updated);
+      this.saveTurn(updated);
       this.db.put('paths', p.id, p);
       const position = dbPos(p, updated);
       this.set('active', position);
@@ -822,7 +832,7 @@ export class Harness {
     if (!await this.matches(job.to, await this.ws.call('capture'))) throw Error('恢复期间工作区再次变化，已保全两端快照');
     this.db.atomic(() => {
       if (job.reviewNode) {
-        this.db.put('turns', job.reviewNode.id, job.reviewNode);
+        this.saveTurn(job.reviewNode);
         this.db.put('code-reviews', job.reviewNode.parent!, job.reviewNode.id);
       }
       this.db.put('paths', job.branch.id, { ...job.branch, materialized: true });
@@ -976,7 +986,7 @@ export class Harness {
     };
     this.db.atomic(() => {
       this.db.put('paths', b.id, b);
-      this.db.put('turns', id, turn);
+      this.saveTurn(turn);
     });
     this.nodeIntroduction(id);
   }
@@ -1024,7 +1034,7 @@ export class Harness {
         };
         this.db.atomic(() => {
           if (pendingReview) {
-            this.db.put('turns', pendingReview.id, pendingReview);
+            this.saveTurn(pendingReview);
             this.db.put('code-reviews', pendingReview.parent!, pendingReview.id);
           }
           this.db.put('paths', b.id, { ...b, materialized: true });

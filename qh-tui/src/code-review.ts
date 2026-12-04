@@ -18,6 +18,10 @@ export interface ReviewHunk {
   followingHeaders?: string[];
 }
 
+export type ReviewEvidence = ReviewHunk & {
+  calls?: { side: 'old' | 'new'; line: number; target: string }[];
+};
+
 export interface ReviewPatch {
   headers: string[];
   hunks: ReviewHunk[];
@@ -62,6 +66,7 @@ export interface ReviewDescription {
   hunk: number;
   first: number;
   last: number;
+  subject?: string;
   text: string;
 }
 
@@ -160,7 +165,7 @@ export function parseIntroduction(answer: string, review: boolean): NodeIntroduc
 export function parseReviewResult(
   kind: 'structure' | 'analysis',
   answer: string,
-  evidence: ReadonlyMap<string, ReviewHunk>,
+  evidence: ReadonlyMap<string, ReviewEvidence>,
   coverage: Coverage
 ): StructureResult | AnalysisResult {
   const raw = modelJson(answer);
@@ -177,6 +182,7 @@ export function parseReviewResult(
     const overview = phrase(raw.overview);
     if (!overview || !Array.isArray(raw.notes)) throw Error('模型未返回概要或代码说明');
     const notes: ReviewDescription[] = [];
+    const invalid = new Map<string, { first: number; last: number }[]>();
     const ranges = new Map<string, ReviewDescription[]>();
     for (const item of raw.notes) {
       const { file, hunk, first, last, text: value } = record(item);
@@ -184,10 +190,14 @@ export function parseReviewResult(
           typeof first !== 'number' || typeof last !== 'number') continue;
       const key = JSON.stringify([file, hunk]), body = evidence.get(key);
       const text = phrase(value);
-      if (!body || !text || !Number.isSafeInteger(first) || !Number.isSafeInteger(last) ||
-          first < 0 || last < first || last >= body.lines.length) continue;
+      if (!body || !text || !Number.isSafeInteger(first) || !Number.isSafeInteger(last)) continue;
+      if (first < 0 || last < first || last >= body.lines.length) {
+        if (!invalid.has(key)) invalid.set(key, []);
+        invalid.get(key)!.push({ first: Math.min(first, last), last: Math.max(first, last) });
+        continue;
+      }
       if (!ranges.has(key)) ranges.set(key, []);
-      ranges.get(key)!.push({ file, hunk, first, last, text });
+      ranges.get(key)!.push({ file, hunk, first, last, text, subject: phrase(record(item).subject) || undefined });
     }
     for (const { file, hunk } of coverage.included) {
       const key = JSON.stringify([file, hunk]), body = evidence.get(key);
@@ -200,9 +210,10 @@ export function parseReviewResult(
       const gap = (end: number, reason: string) => {
         while (row < end) {
           if (!/^[+-]/.test(body.lines[row]!.text)) { row++; continue; }
-          const first = row++;
-          while (row < end && /^[+-]/.test(body.lines[row]!.text)) row++;
-          notes.push({ file, hunk, first, last: row - 1, text: reason });
+          const outside = (i: number) => invalid.get(key)?.some(range => range.first <= i && range.last >= i) ?? false;
+          const first = row++, bad = outside(first);
+          while (row < end && /^[+-]/.test(body.lines[row]!.text) && outside(row) === bad) row++;
+          notes.push({ file, hunk, first, last: row - 1, text: bad ? '模型说明范围越界，无法核对此处修改' : reason });
         }
       };
       for (let i = 0; i < candidates.length; i++) {
@@ -246,14 +257,18 @@ export function parseReviewResult(
       const source = symbols.find(symbol => symbol.id === from)!;
       const target = symbols.find(symbol => symbol.id === to)!;
       const quote = phrase(row.quote);
-      const lines = evidence.get(JSON.stringify([anchor.file, anchor.hunk]))!.lines;
+      const body = evidence.get(JSON.stringify([anchor.file, anchor.hunk]))!;
+      const lines = body.lines;
       const witness = lines.filter(line => line[anchor.side] !== undefined &&
         line[anchor.side]! >= anchor.start && line[anchor.side]! <= anchor.end).map(line => line.text.slice(1)).join('\n');
-      const owner = target.group.split('::').pop()!;
-      const member = target.name.split('(')[0]!.trim().split(/\s+|::/).pop()!;
-      const confirmed = source.anchor.file === anchor.file && source.anchor.hunk === anchor.hunk &&
-        source.anchor.side === anchor.side && source.anchor.start <= anchor.start && source.anchor.end >= anchor.end &&
-        !!member && !!owner && quote.includes(owner + '::' + member + '(') && witness.includes(quote);
+      const memberName = (symbol: ReviewSymbol) => symbol.name.split('(')[0]!.trim().split(/\s+|::/).pop();
+      const targetName = target.group + '::' + memberName(target);
+      const confirmed = !!quote && witness.includes(quote) && source.anchor.file === anchor.file &&
+        source.anchor.hunk === anchor.hunk && source.anchor.side === anchor.side &&
+        source.anchor.start <= anchor.start && source.anchor.end >= anchor.end &&
+        symbols.filter(s => s.group === target.group && memberName(s) === memberName(target)).length === 1 &&
+        !!body.calls?.some(call => call.side === anchor.side && call.line >= anchor.start &&
+          call.line <= anchor.end && call.target === targetName);
       relations.push({ from, to, anchor, kind, detail, confirmed });
     }
     else if (from || to) unresolved.push(from + ' → ' + to + ' · 关系位置或端点无法核对');

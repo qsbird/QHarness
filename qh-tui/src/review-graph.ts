@@ -66,9 +66,10 @@ export function graphLines(data: StructureResult, cards: ReturnType<typeof class
     const edge = edges[(lane + relationOffset) % edges.length]!;
     const from = points.get(edge.from)!, to = points.get(edge.to)!;
     if (!from || !to) return;
-    if (from.y > height - 2 || to.y > height - 2) {
+    if ([from, to].some(point => point.card < camera || point.card >= camera + count ||
+        point.y < top + 2 || point.y >= top + 2 + memberRoom)) {
       const target = data.symbols.find(symbol => symbol.id === (edge.from === selected?.id ? edge.to : edge.from));
-      write(0, lane, (edge.from === selected?.id ? '→ ' : '← ') + edge.kind + ' · ' + target?.name + '（屏外）', width);
+      write(0, lane, (edge.from === selected?.id ? '→ ' : '← ') + edge.kind + ' · 屏外 ' + target?.group + '::' + target?.name, width);
       return;
     }
     const direction = to.card >= from.card ? 1 : -1;

@@ -1,4 +1,4 @@
-import { decodeKittyPrintable, matchesKey, visibleWidth, replaceControlCharacters, sliceByColumn, stripTerminalSequences, truncateToWidth, wrapTextWithAnsi, type Editor, type TuiMouseEvent } from '@earendil-works/pi-tui';
+import { decodeKittyPrintable, matchesKey, visibleWidth, replaceControlCharacters, stripTerminalSequences, truncateToWidth, wrapTextWithAnsi, type Editor, type TuiMouseEvent } from '@earendil-works/pi-tui';
 import type {
   AnalysisResult, BackgroundResult, CodeAnchor, CodeReview, FileReading, ReviewPatch,
   ReviewReading, StructureResult,
@@ -51,6 +51,9 @@ export class CodeReviewView {
   private combined?: { main: AnalysisResult; supplement: AnalysisResult; data: AnalysisResult };
   private annotated?: { data: AnalysisResult; source: DiffRow[]; width: number; column: number; rows: DisplayRow[] };
   private graph?: { data: StructureResult; cards: ReturnType<typeof classCards> };
+  private pickerTop = 0;
+  private pickerVisible = 0;
+  private bodyHeight = 0;
   private splitWidth = 0;
   private diffHeight = 0;
   private detailView?: 'coverage' | 'relations' | 'overview';
@@ -170,7 +173,7 @@ export class CodeReviewView {
   }
 
   private filesMatching(query: string) {
-    query = query.replaceAll('\\\\', '/').toLowerCase();
+    query = query.replaceAll('\\', '/').toLowerCase();
     return this.review.files.filter(item => item.path.toLowerCase().includes(query));
   }
   private openFiles() { this.picker = { query: '', index: this.file }; }
@@ -344,6 +347,7 @@ export class CodeReviewView {
     const diffHeight = wide ? height : Math.max(1, Math.floor((height - 1) * 0.45));
     const rightWidth = wide ? width - leftWidth - 3 : width;
     const panelHeight = wide ? height : Math.max(1, height - diffHeight - 1);
+    this.bodyHeight = height;
     this.splitWidth = leftWidth;
     this.diffHeight = diffHeight;
     if (this.picker) return this.fileList(width, height);
@@ -397,6 +401,8 @@ export class CodeReviewView {
     const full = selected ? wrapTextWithAnsi(singleLine(selected.path), width) : [];
     const room = Math.max(1, height - 2 - Math.min(full.length, Math.floor(height / 3)));
     const top = Math.max(0, Math.min(files.length - room, picker.index - Math.floor(room / 2)));
+    this.pickerTop = top;
+    this.pickerVisible = Math.min(files.length - top, room);
     return ['F2 变更文件 · 输入路径筛选　↑↓ 选择　Enter 打开　Esc 返回', '筛选 › ' + picker.query,
       ...files.slice(top, top + room).map((item, i) => {
         const change = /^0+$/.test(item.oldMode) ? 'A' : /^0+$/.test(item.mode) ? 'D' : 'M';
@@ -404,7 +410,19 @@ export class CodeReviewView {
       }), ...(files.length ? full : ['没有匹配的文件'])].slice(0, height);
   }
   mouse(event: TuiMouseEvent) {
-    if (this.picker || this.detailView || event.y < 1) return false;
+    if (event.y < 1 || event.y > this.bodyHeight) return false;
+    if (this.picker) {
+      if (event.type === 'wheel' && event.wheelDelta) {
+        this.picker.index = adjusted(this.picker.index + Math.sign(event.wheelDelta) * 3, this.filesMatching(this.picker.query).length);
+        return true;
+      }
+      const item = event.y - 3;
+      if (event.type !== 'click' || item < 0 || item >= this.pickerVisible) return false;
+      this.picker.index = this.pickerTop + item;
+      this.fileKey('\r');
+      return true;
+    }
+    if (this.detailView) return false;
     if (event.type === 'click' && event.y === 1 && event.x < this.splitWidth) { this.openFiles(); return true; }
     if (event.type !== 'wheel' || !event.wheelDelta ||
         (this.panel !== 'analysis' && (event.x >= this.splitWidth || event.y > this.diffHeight))) return false;
