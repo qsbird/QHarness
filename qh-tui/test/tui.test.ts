@@ -98,10 +98,11 @@ test('the cursor, send destination and Chinese question remain readable across t
     assert.ok(rows.every(row => visibleWidth(row) <= width), 'terminal width ' + width);
     assert.match(screen, /发送到\s+A1\b/);
     assert.match(screen, /正文证据/);
-    const source = rows.find(row => row.includes('◉') && row.includes('检索原文'));
-    const cursor = rows.find(row => row.includes('›') && row.includes('比较索引'));
+    const source = rows.find(row => /◉ A1\b/.test(row));
+    const cursor = rows.find(row => /› .*B1\b/.test(row));
     assert.ok(source && cursor && source !== cursor, 'independent markers at width ' + width);
-    assert.doesNotMatch(cursor.slice(0, cursor.indexOf('比较索引')), /qharness\/|7eac39bc/);
+    assert.doesNotMatch(cursor.split(' │ ').at(0)!, /qharness\/|7eac39bc|比较索引/);
+    assert.match(screen, /比较索引/);
     const first = rows.findIndex(row => /预览\s+B1\b/.test(row));
     assert.ok(first >= 0, screen);
     const header = rows[first]!;
@@ -127,14 +128,14 @@ test('folds hide descendants without moving the send target and evidence jumps r
   await view.key('\x1b[H');
   await view.key(' ');
   assert.match(screen(), /发送到\s+A1\b/);
-  assert.doesNotMatch(screen(), /question-a2|隐藏的来源/);
+  assert.doesNotMatch(screen(), /◉ A1\b|○ B2\b/);
   await view.key(' ');
-  assert.match(screen(), /隐藏的来源/);
+  assert.match(screen(), /○ B2\b/);
 
   await view.key('\x1b[B');
   await view.key('\x1b[B');
   await view.key(' ');
-  assert.doesNotMatch(screen(), /隐藏的来源/);
+  assert.doesNotMatch(screen(), /○ B2\b/);
   await view.key('\x1b[A');
   await view.key('e');
   await view.key('\r');
@@ -269,6 +270,7 @@ test('a long question and tool transcript cannot displace the final answer on th
   app.preview = id => { reads++; return preview(id); };
   assert.match(screen(), /answer-a2/);
   assert.equal(reads, 0);
+  await view.key('t');
   await view.key('t');
   assert.match(screen(), /evidence-a2/);
   assert.equal(reads, 1);

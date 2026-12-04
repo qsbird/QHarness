@@ -53,7 +53,7 @@ export function layoutRounds(
     const fork = next.length + here.length > 1;
     const hasChildren = next.length + aliases.length > 0;
     const extendsBelow = hasChildren && !folded.has(turn.id);
-    const round = parentRound + (turn.kind === 'root' || turn.kind === 'sync' ? 0 : 1);
+    const round = parentRound + (turn.kind === 'root' || turn.kind === 'sync' || turn.kind === 'review' ? 0 : 1);
     // A single child sits directly below its parent. Only siblings get an elbow.
     const sibling = connection === 'sibling';
     const prefix = rails + (sibling ? '├─' : connection === 'lastSibling' ? '╰─' : '');

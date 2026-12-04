@@ -16,7 +16,7 @@ async function main() {
     import('./native-ui.js'),
   ]);
   const ui = createNativeUI();
-  const app = await Harness.open(resolve(args[0]!), { pi: { extensionFactories: [ui.extension] } });
+  const app = await Harness.open(resolve(args[0]!), { nodeSummaries: true, pi: { extensionFactories: [ui.extension] } });
   try {
     await ui.run(app);
   } finally {

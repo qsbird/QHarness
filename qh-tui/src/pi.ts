@@ -371,6 +371,10 @@ export class PiDriver {
     this.checkResponse();
   }
 
+  async reviewContext(content: string) {
+    await this.session.sendCustomMessage({ customType: 'qh.review-context', display: false, content });
+  }
+
   async sync(text: string, read: SnapshotReader): Promise<void> {
     const priorTools = this.session.getActiveToolNames();
     this.reader.current = read;
@@ -440,7 +444,7 @@ export class PiDriver {
     return lines.join('\n');
   }
 
-  private extractionModel() {
+  extractionModel() {
     if (!this.summaryModel) {
       if (!this.session.model) throw new Error('请先配置 Pi 模型');
       return this.session.model;
@@ -457,20 +461,18 @@ export class PiDriver {
   }
 
   /** Budget in UTF-8 bytes, conservatively reserving response and provider overhead. */
-  extractionBudget(): number {
-    const model = this.extractionModel();
+  extractionBudget(model = this.extractionModel()): number {
     return Math.min(64000, Math.floor(model.contextWindow / 2));
   }
 
-  async completeExtraction(instructions: string, input: string): Promise<string> {
-    const model = this.extractionModel();
+  async completeExtraction(instructions: string, input: string, signal?: AbortSignal, model = this.extractionModel()): Promise<string> {
     const response = await this.session.modelRuntime.completeSimple(
       model,
       {
         systemPrompt: instructions,
         messages: [{ role: 'user', content: input, timestamp: Date.now() }],
       },
-      { maxTokens: Math.min(model.maxTokens, Math.floor(model.contextWindow / 4)) }
+      { signal, maxTokens: Math.min(model.maxTokens, Math.floor(model.contextWindow / 4)) }
     );
     if (response.stopReason !== 'stop')
       throw new Error(response.errorMessage ?? '提取结果未完整返回：' + response.stopReason);

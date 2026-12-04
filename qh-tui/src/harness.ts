@@ -10,6 +10,8 @@ import { WorkspaceClient } from './workspace-client.js';
 import { PiDriver, type ModelSelection, type PiOptions } from './pi.js';
 import { extractCandidates, type Candidate } from './merge.js';
 import { Store, acquireProjectLock, type Position, type Branch, type Turn } from './store.js';
+import { ReviewBackground } from './review-background.js';
+import type { CodeAnchor, CodeReview, ReviewReading } from './code-review.js';
 export type { Turn, Position, Branch } from './store.js';
 export interface Draft {
   id: string;
@@ -25,6 +27,7 @@ export interface Draft {
 type Options = {
   dataDir?: string;
   watch?: boolean;
+  nodeSummaries?: boolean;
   pi?: PiOptions;
   fault?: (stage: 'after-ref' | 'during-restore' | 'after-navigate' | 'after-delivery') => void;
 };
@@ -32,6 +35,7 @@ interface SwitchJob {
   from: Position;
   to: Position;
   branch: Branch;
+  reviewNode?: Turn;
 }
 interface Hold {
   reason: string;
@@ -77,6 +81,7 @@ export class Harness {
   private closed = false;
   private inputEpoch = 0;
   private readonly pendingInputs = new Set<PendingInput>();
+  private readonly reviewBackground: ReviewBackground;
   private constructor(
     private db: Store,
     private preferences: Store,
@@ -84,7 +89,9 @@ export class Harness {
     private pi: PiDriver,
     private lock: Server,
     private opts: Options
-  ) {}
+  ) {
+    this.reviewBackground = new ReviewBackground(db, ws, pi, () => this.changed());
+  }
 
   static async open(project: string, opts: Options = {}): Promise<Harness> {
     const root = fs.realpathSync.native(
@@ -408,6 +415,7 @@ export class Harness {
           this.pi.applySelection(preferred, true);
       }
       this.rememberCursor();
+      this.nodeIntroduction(root.id);
       return;
     }
     const switched = this.value<SwitchJob>('switch');
@@ -588,9 +596,57 @@ export class Harness {
     const turn = this.turn(id);
     return {
       turn,
-      transcript: this.pi.transcript(turn.preAnchor, turn.anchor),
+      transcript: turn.kind === 'review'
+        ? this.reviewHistory(id).map(activity => this.pi.transcript(activity.preAnchor, activity.anchor) || activity.text).join('\n\n')
+        : this.pi.transcript(turn.preAnchor, turn.anchor),
       sources: [...new Set(this.adoptions(id).flatMap((c) => c.sources))],
     };
+  }
+  reviewHistory(id: string) {
+    return this.db.list<Turn>('review-activity/' + id);
+  }
+  nodeIntroduction(id: string, retry = false) {
+    if (this.opts.nodeSummaries) return this.reviewBackground.introduction(this.turn(id), retry);
+  }
+  reviewReading(id: string): ReviewReading | undefined {
+    return this.db.get('review-reading', id);
+  }
+  saveReviewReading(id: string, reading: ReviewReading) {
+    if (!this.closing) this.db.put('review-reading', id, reading);
+  }
+  reviewStructure(review: CodeReview, retry = false) {
+    return this.reviewBackground.structure(review, this.turn(review.originalId), retry);
+  }
+  reviewAnalysis(review: CodeReview, retry = false) {
+    return this.reviewBackground.analysis(review, this.turn(review.originalId), retry);
+  }
+  async reviewPatch(originalId: string, file: string) {
+    const { before, after } = this.turn(originalId);
+    const [old, next] = await Promise.all([this.ws.call('load', before), this.ws.call('load', after)]);
+    return this.ws.call('reviewPatch', old, next, file);
+  }
+  async sendCodeReview(review: CodeReview, text: string, anchor?: CodeAnchor) {
+    if (!text.trim()) throw Error('请输入提示词');
+    const epoch = this.inputEpoch;
+    return this.serial(async () => {
+      const active = this.active();
+      if (active.turnId !== review.nodeId || active.pathId !== review.pathId)
+        throw Error('Review 工作位置已改变，请从轮次树重新打开');
+      let context: string | undefined;
+      if (anchor) {
+        const patch = await this.reviewPatch(review.originalId, anchor.file);
+        const hunk = patch.hunks[anchor.hunk];
+        const index = hunk?.lines.findIndex(line => line[anchor.side] === anchor.start) ?? -1;
+        if (!hunk || index < 0) throw Error('引用的差异位置无法定位');
+        context = '用户引用原始轮次 ' + review.originalId + ' 的差异。当前实际工作区位于其 Review 节点。' +
+          '以下历史源码仅作参考。\n' + JSON.stringify(anchor) + '\n' + hunk.header + '\n' +
+          hunk.lines.slice(Math.max(0, index - 12), index + 13).map(line => line.text).join('\n').slice(0, 6000);
+      }
+      return this.sendChat(text, review.pathId, epoch, async () => {
+        if (context) await this.pi.reviewContext(context);
+        await this.pi.prompt(text);
+      });
+    });
   }
   private lineage(id: string) {
     const nodes: Turn[] = [];
@@ -678,7 +734,9 @@ export class Harness {
       }
       if (this.stopping || this.closing) throw Error('已停止');
       this.set('run', job);
-      job.marker = this.pi.mark('operation', { id: job.id, kind });
+      job.marker = this.pi.mark('operation', {
+        id: job.id, kind, reviewNodeId: this.turn(a.turnId).kind === 'review' ? a.turnId : undefined,
+      });
       this.set('run', job);
       this.changed();
       let failure = '';
@@ -710,7 +768,11 @@ export class Harness {
   private finishRun(job: RunJob, s: Snapshot, failure: string) {
     const a = job.position;
     const received = job.marker && job.kind === 'merge' && this.pi.receipt(job.marker, job.text);
-    const anchor = this.pi.mark('turn-end', { turnId: job.id, status: failure ? 'aborted' : 'complete' });
+    const node = this.turn(a.turnId);
+    const reviewing = node.kind === 'review';
+    const anchor = this.pi.mark('turn-end', {
+      turnId: reviewing ? node.id : job.id, status: failure ? 'aborted' : 'complete',
+    });
     const t: Turn = {
       id: job.id,
       parent: a.turnId,
@@ -724,11 +786,16 @@ export class Harness {
       anchor,
     };
     const p = this.branch(a.pathId);
-    p.tip = t.id;
+    const updated = reviewing ? { ...node, after: t.after, anchor: t.anchor, answer: t.answer } : t;
+    p.tip = updated.id;
     this.db.atomic(() => {
-      this.db.put('turns', t.id, t);
+      if (reviewing) {
+        this.db.put('review-activity/' + node.id, t.id, t);
+        this.db.del('pi-cursors', positionKey(a));
+      }
+      this.db.put('turns', updated.id, updated);
       this.db.put('paths', p.id, p);
-      const position = dbPos(p, t);
+      const position = dbPos(p, updated);
       this.set('active', position);
       const selection = this.running ? this.pi.selection() : undefined;
       if (selection) this.db.put('pi-selections', positionKey(position), selection);
@@ -740,6 +807,7 @@ export class Harness {
       }
       this.clear('run');
     });
+    this.nodeIntroduction(updated.id);
     return t;
   }
   private adoptions(turnId: string): Candidate[] {
@@ -750,24 +818,29 @@ export class Harness {
     this.opts.fault?.('after-navigate');
     if (!await this.matches(job.to, await this.ws.call('capture'))) throw Error('恢复期间工作区再次变化，已保全两端快照');
     this.db.atomic(() => {
+      if (job.reviewNode) {
+        this.db.put('turns', job.reviewNode.id, job.reviewNode);
+        this.db.put('code-reviews', job.reviewNode.parent!, job.reviewNode.id);
+      }
       this.db.put('paths', job.branch.id, { ...job.branch, materialized: true });
       this.set('active', job.to);
       this.clear('switch');
       this.clear('hold');
     });
+    if (job.reviewNode) this.nodeIntroduction(job.reviewNode.id);
   }
-  private async changeTo(node: Turn, branch: Branch, source: Snapshot, origin: Branch) {
+  private async changeTo(node: Turn, branch: Branch, source: Snapshot, origin: Branch, createReview = false) {
     const to = dbPos(branch, node),
       from = this.active();
     if (from.turnId === to.turnId && from.pathId === to.pathId && await this.matches(to, source)) return;
     this.checkNativeWork();
     this.rememberCursor();
-    const job: SwitchJob = { from, to, branch };
+    const job: SwitchJob = { from, to, branch, reviewNode: createReview ? node : undefined };
     const target = await this.ws.call('load', to.snapshot);
     await this.ws.call('checkRestorePaths', source, target);
     this.db.atomic(() => {
       if (!branch.materialized) {
-        const prior = positionKey({ pathId: origin.id, turnId: node.id });
+        const prior = positionKey({ pathId: origin.id, turnId: createReview ? node.parent! : node.id });
         const cursor = this.db.get<string>('pi-cursors', prior);
         const choice = this.db.get<ModelSelection>('pi-selections', prior);
         if (cursor) this.db.put('pi-cursors', positionKey(to), cursor);
@@ -787,9 +860,13 @@ export class Harness {
   }
   private async select(id: string, boundary: 'before' | 'after', forceFork: boolean, pathId?: string, verified?: Snapshot) {
     const selected = this.turn(id);
+    if (selected.kind === 'review' && (boundary === 'before' || forceFork))
+      throw Error('代码 Review 节点只有一个工作位置');
     const rewriting = boundary === 'before' && selected.parent !== null;
     const target = rewriting ? this.turn(selected.parent!) : selected;
     const branch = this.pathAt(selected, pathId);
+    if (branch.reviewOf && selected.id !== branch.tip)
+      throw Error('请通过原轮次的路径继续普通对话');
     const branchToUse =
       !forceFork && !rewriting && branch.tip === target.id ? branch : this.newBranch(target);
     const current = verified ?? await this.ws.call('capture');
@@ -814,9 +891,65 @@ export class Harness {
     });
   }
 
+  async openCodeReview(turnId: string, pathId?: string, stop = false): Promise<CodeReview> {
+    const selected = this.turn(turnId);
+    const original = selected.kind === 'review' ? this.turn(selected.parent!) : selected;
+    const existingId = this.db.get<string>('code-reviews', original.id);
+    const active = this.active();
+    // Reopening the current Review is a read-only view change even during a reply.
+    if (this.busy && existingId === active.turnId && !this.issue())
+      return this.describeCodeReview(original, active.turnId, active.pathId);
+    this.checkNativeWork();
+    if (this.busy) {
+      if (!stop) throw Error('任务正在运行。请选择停止并切换');
+      await this.stop();
+    }
+    return this.serial(async () => {
+      const [before, after] = await Promise.all([
+        this.ws.call('load', original.before), this.ws.call('load', original.after),
+      ]);
+      const files = await this.ws.call('reviewFiles', before, after);
+      if (!files.length) throw Error('本轮没有工作区文件差异');
+      const existing = this.db.get<string>('code-reviews', original.id);
+      const verified = await this.reconcile(false);
+      if (!verified) await this.guard();
+      const current = verified ?? await this.ws.call('capture');
+      if (!await this.matches(this.active(), current)) throw Error('激活之前工作区又有变化，请重新选择');
+      let node: Turn, branch: Branch;
+      if (existing) {
+        node = this.turn(existing);
+        branch = this.branch(node.pathId);
+        await this.changeTo(node, branch, current, branch);
+      } else {
+        const origin = this.pathAt(original, pathId);
+        const id = createHash('sha256').update('code-review/' + original.id).digest('hex');
+        branch = { id, ref: 'qharness/review-' + id, tip: 'review-' + id, materialized: false, reviewOf: original.id };
+        node = {
+          id: branch.tip, parent: original.id, pathId: branch.id, kind: 'review',
+          text: '代码Review', answer: '', before: original.after, after: original.after,
+          preAnchor: original.anchor, anchor: original.anchor,
+        };
+        await this.changeTo(node, branch, current, origin, true);
+      }
+      const review = { originalId: original.id, nodeId: node.id, pathId: branch.id, files };
+      this.reviewStructure(review);
+      this.reviewAnalysis(review);
+      return review;
+    });
+  }
+
+  private async describeCodeReview(original: Turn, nodeId: string, pathId: string): Promise<CodeReview> {
+    const [before, after] = await Promise.all([
+      this.ws.call('load', original.before), this.ws.call('load', original.after),
+    ]);
+    const files = await this.ws.call('reviewFiles', before, after);
+    return { originalId: original.id, nodeId, pathId, files };
+  }
+
   /** Give a mixed/foreign working tree a permanent, selectable recovery point before replacing it. */
   private async preserve(snapshot: Snapshot, parent: Turn) {
     if (snapshot.id === (await this.ws.call('load', parent.after)).id) return;
+    if (parent.kind === 'review') parent = this.turn(parent.parent!);
     const id =
       'saved-' +
       createHash('sha256')
@@ -842,6 +975,7 @@ export class Harness {
       this.db.put('paths', b.id, b);
       this.db.put('turns', id, turn);
     });
+    this.nodeIntroduction(id);
   }
   async recover(choice: 'original' | 'target' | 'attach', parentId?: string) {
     return this.serial(async () => {
@@ -866,8 +1000,10 @@ export class Harness {
       if (choice === 'attach') {
         const ref = await this.ws.call('branch');
         if (!ref) throw Error('归属前请先检出具名 Git 分支');
-        const bound = this.paths().find((p) => p.ref === ref && p.materialized);
-        const selected = this.turn(parentId ?? bound?.tip ?? active.turnId);
+        const pendingReview = job?.branch.ref === ref ? job.reviewNode : undefined;
+        const bound = pendingReview ? job!.branch : this.paths().find((p) => p.ref === ref && p.materialized);
+        let selected = pendingReview ?? this.turn(parentId ?? bound?.tip ?? active.turnId);
+        if (selected.kind === 'review' && bound?.tip !== selected.id) selected = this.turn(selected.parent!);
         if (bound && selected.id !== bound.tip)
           throw Error('该 Git 分支已绑定路径，请选其末端归属，或恢复后从历史轮另开');
         const b: Branch = bound ?? { id: key(), ref, tip: selected.id, materialized: true };
@@ -880,11 +1016,15 @@ export class Harness {
           kind: 'sync',
           text: '接入外部工作区\n' + (await this.ws.call('changes', await this.ws.call('load', selected.after), current)).join('\n'),
           fixed: current.id,
-          marker: this.pi.mark('external', { ref }),
+          marker: this.pi.mark('external', { ref, reviewNodeId: selected.kind === 'review' ? selected.id : undefined }),
           selections: [],
         };
         this.db.atomic(() => {
-          this.db.put('paths', b.id, b);
+          if (pendingReview) {
+            this.db.put('turns', pendingReview.id, pendingReview);
+            this.db.put('code-reviews', pendingReview.parent!, pendingReview.id);
+          }
+          this.db.put('paths', b.id, { ...b, materialized: true });
           this.set('active', from);
           this.set('run', attach);
           this.clear('switch');
@@ -917,9 +1057,14 @@ export class Harness {
       // A real branch may have advanced externally. Keep its commits and use a fresh ref for the historical state.
       const snap = await this.ws.call('load', target.snapshot);
       const actualHead = await this.ws.call('refHead', b.ref);
-      if ((actualHead && actualHead !== snap.head) || (!actualHead && b.materialized))
-        b = this.newBranch(this.turn(target.turnId));
-      const repair: SwitchJob = { from: active, to: { ...target, pathId: b.id, ref: b.ref }, branch: b };
+      if ((actualHead && actualHead !== snap.head) || (!actualHead && b.materialized)) {
+        const replacement = this.newBranch(job?.reviewNode?.id === target.turnId ? job.reviewNode : this.turn(target.turnId));
+        b = b.reviewOf ? { ...b, ref: replacement.ref, materialized: false } : replacement;
+      }
+      const repair: SwitchJob = {
+        from: active, to: { ...target, pathId: b.id, ref: b.ref }, branch: b,
+        reviewNode: choice === 'target' ? job?.reviewNode : undefined,
+      };
       await this.ws.call('checkRestorePaths', current, snap);
       this.set('switch', repair);
       await this.ws.call('checkout', b.ref, snap, !b.materialized);
@@ -934,6 +1079,8 @@ export class Harness {
     targetTurn: string,
     options: { sourcePathId?: string; targetPathId?: string } = {}
   ): Promise<Draft> {
+    if ([sourceTip, targetTurn].some(id => this.turn(id).kind === 'review'))
+      throw Error('请在普通轮次上选择合入来源和目标');
     return this.serial(async () => {
       const source = this.lineage(sourceTip),
         target = this.lineage(targetTurn);
@@ -1027,6 +1174,7 @@ export class Harness {
   close(): Promise<void> {
     if (this.closing) return this.closing;
     this.rememberCursor();
+    this.reviewBackground.close();
     clearTimeout(this.timer);
     for (const w of this.watchers) w.close();
     this.closing = Promise.resolve().then(() => this.shutdown());

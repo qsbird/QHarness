@@ -285,6 +285,11 @@ export function createNativeUI() {
     app = harness;
     rendered = app.active();
     const detach = harness.attachNativeInput();
+    const offReviewStream = harness.nativeSession.subscribe(event => {
+      if (!view || harness.nativeSilent || event.type !== 'message_update' || event.message.role !== 'assistant') return;
+      const reply = event.message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
+      view.reviewStream(reply);
+    });
     const off = app.onChange(() => {
       updateWidget();
       view?.change();
@@ -311,6 +316,7 @@ export function createNativeUI() {
       }
     });
     disconnect = () => {
+      offReviewStream();
       off();
       detach();
       if (pending) clearImmediate(pending);

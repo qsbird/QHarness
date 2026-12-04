@@ -5,6 +5,7 @@ import { GitRounds } from "./git-rounds.js";
 import { GitWorktree } from "./git-scope.js";
 import { upgradeLegacySnapshot, validateLegacySnapshot } from "./legacy-snapshots.js";
 import { execFileSync } from "node:child_process";
+import { parsePatch } from "./code-review.js";
 
 export interface Snapshot {
   id: string;
@@ -85,11 +86,12 @@ export class Workspace {
   private git(...args: string[]): string {
     return this.runGit(args);
   }
-  private runGit(args: string[], input?: string): string {
-    return execFileSync("git", ["-c", "core.hooksPath=" + path.join(this.storage, "no-hooks"), ...args], {
+  private runGit(args: string[], input?: string, raw = false): string {
+    const output = execFileSync("git", ["-c", "core.hooksPath=" + path.join(this.storage, "no-hooks"), ...args], {
       cwd: this.root, env: this.env, encoding: "utf8", windowsHide: true, input, stdio: ["pipe", "pipe", "pipe"],
       maxBuffer: 256 * 1024 * 1024,
-    }).replace(/[\r\n]+$/, "");
+    });
+    return raw ? output.replace(/\n$/, "") : output.replace(/[\r\n]+$/, "");
   }
   branch(): string | null {
     try {
@@ -267,6 +269,26 @@ export class Workspace {
   }
   changes(before: Snapshot, after: Snapshot): string[] {
     return this.differences(before.worktree, after.worktree).map(e => e.path);
+  }
+  reviewFiles(before: Snapshot, after: Snapshot) {
+    return this.differences(before.worktree, after.worktree);
+  }
+  reviewPatch(before: Snapshot, after: Snapshot, name: string) {
+    validName(name);
+    const patch = this.runGit(["--attr-source=" + after.worktree, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+      "--no-indent-heuristic", "--diff-algorithm=myers", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/",
+      "--submodule=short", before.worktree, after.worktree, "--", ":(literal)" + name], undefined, true);
+    return parsePatch(patch);
+  }
+  reviewContext(before: Snapshot, after: Snapshot, file: import("./code-review.js").ReviewFile, old: number, next: number) {
+    const excerpt = (snapshot: Snapshot, mode: string, oid: string, line: number) => {
+      if (!line || !mode.startsWith("100") || this.blobs.size(oid) > evidenceFileLimit) return undefined;
+      // The path and OID came from the same pinned file inventory.
+      const text = this.smallText(mode, this.fileBlob(snapshot, file.path));
+      const start = Math.max(1, line - 12);
+      return text === null ? undefined : { start, lines: text.split("\n").slice(start - 1, line + 12) };
+    };
+    return { old: excerpt(before, file.oldMode, file.oldOid, old), new: excerpt(after, file.mode, file.oid, next) };
   }
   private smallText(mode: string, oid: string): string | null {
     if (mode === "000000") return "";

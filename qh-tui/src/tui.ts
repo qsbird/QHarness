@@ -16,9 +16,11 @@ import type { Candidate } from './merge.js';
 import type { Turn } from './store.js';
 import type { Theme } from '@earendil-works/pi-coding-agent';
 import { layoutRounds, type RoundRow as TreeRow } from './round-tree.js';
+import { CodeReviewView, type CodeReviewPort } from './code-review-view.js';
+import type { BackgroundResult, NodeIntroduction } from './code-review.js';
 
 type Node = Turn;
-type Path = { id: string; ref: string; tip: string };
+type Path = { id: string; ref: string; tip: string; reviewOf?: string };
 type Review = {
   id: string;
   source: string;
@@ -29,15 +31,16 @@ type Review = {
   candidates: Candidate[];
 };
 type Recovery = 'original' | 'target' | 'attach';
-type Switch = { id: string; before: boolean; fork: boolean; pathId?: string };
+type Switch = { id: string; before: boolean; fork: boolean; pathId?: string; codeReview?: boolean };
 type Stale = 'latest' | 'original';
 
 /** View boundary. Navigation and rendering may read the port; only named actions mutate it. */
-export interface WorkbenchPort {
+export interface WorkbenchPort extends Partial<Omit<CodeReviewPort, 'active' | 'preview'>> {
   active(): { pathId: string; turnId: string; ref: string };
   paths(): readonly Path[];
   turns(): readonly Node[];
   preview(id: string): { turn: Node; transcript: string; sources: string[] };
+  nodeIntroduction?(id: string, retry?: boolean): BackgroundResult<NodeIntroduction> | undefined;
   activate(
     id: string,
     boundary: 'before' | 'after',
@@ -84,6 +87,7 @@ const kinds: Record<Node['kind'], string> = {
   sync: '手改同步',
   aborted: '已中止',
   merge: '采纳',
+  review: '代码Review',
 };
 type TreeInk = 'accent' | 'borderMuted' | 'muted' | 'success' | 'warning' | 'error';
 const ansiInk: Record<TreeInk, number> = {
@@ -100,7 +104,8 @@ interface RowFrame {
   connector: string;
 }
 
-type Screen = 'tree' | 'review' | 'compare' | 'prompt' | 'candidate' | 'sources' | 'drafts';
+type Screen = 'tree' | 'codeReview' | 'review' | 'compare' | 'prompt' | 'candidate' | 'sources' | 'drafts';
+type PreviewMode = 'intro' | 'body' | 'trace';
 type Dialog = { kind: 'switch'; request: Switch } | { kind: 'stale' } | { kind: 'recover' };
 type EditorDraft = { text: string; selection: string };
 
@@ -112,13 +117,14 @@ export class Workbench implements Component {
   private pathHint = '';
   private source?: { id: string; pathId: string; label: string };
   private detailOffset = 0;
-  private showTrace = false;
+  private previewMode: PreviewMode = 'intro';
   private previewPane?: { x: number; y: number; height: number };
   private answerBody?: { turn: Node; text: string };
   private treeColumn = 0;
   private help = false;
   private helpOffset = 0;
   private review?: Review;
+  private codeReview?: CodeReviewView;
   private choice = 0;
   private selected = new Set<string>();
   private expanded = false;
@@ -164,27 +170,36 @@ export class Workbench implements Component {
     this.tree = undefined;
     this.repaint();
   }
+  reviewStream(text: string) {
+    this.codeReview?.stream(text);
+  }
   private enterTree() {
     const a = this.app.active();
     this.screen = 'tree';
     this.highlighted = a.turnId;
     this.pathHint = a.pathId;
     this.detailOffset = 0;
+    this.previewMode = 'intro';
     this.viewingEvidence = false;
+    this.unfoldAncestors(a.turnId);
+  }
+  private unfoldAncestors(id: string) {
+    if (!this.folded.size) return;
+    const { nodes } = this.treeData();
+    for (let parent = nodes.get(id)?.parent; parent; parent = nodes.get(parent)?.parent)
+      if (this.folded.delete(parent)) this.tree = undefined;
   }
   private treeData() {
     if (!this.tree) {
       const branches = this.app.paths();
       const turns = this.app.turns();
       const nodes = new Map(turns.map(t => [t.id, t]));
-      const paths = new Map(branches.map((p, i) => [p.id, { label: pathLabel(i), ref: summary(p.ref) }]));
+      const ordinary = branchLabels(branches);
+      const paths = new Map(branches.map(p => [p.id, { label: ordinary.get(p.id) ?? '', ref: summary(p.ref) }]));
       const active = this.app.active();
-      let round = 0;
-      for (let t = nodes.get(active.turnId); t; t = t.parent ? nodes.get(t.parent) : undefined)
-        if (t.kind !== 'root' && t.kind !== 'sync') round++;
       this.tree = {
         rows: layoutRounds(turns, branches, this.folded), paths, nodes,
-        destination: (paths.get(active.pathId)?.label ?? '?') + round,
+        destination: positionLabel(active.turnId, active.pathId, nodes, ordinary),
       };
     }
     return this.tree;
@@ -206,9 +221,10 @@ export class Workbench implements Component {
     this.highlighted = row.turn.id;
     this.pathHint = row.pathId;
     this.detailOffset = 0;
-    this.showTrace = false;
+    this.previewMode = 'intro';
   }
   private evidence(id: string) {
+    if (this.treeData().nodes.get(id)?.kind === 'review') return clean(this.app.preview(id).transcript);
     let body = this.transcriptCache.get(id);
     if (body === undefined) {
       body = clean(this.app.preview(id).transcript);
@@ -219,6 +235,9 @@ export class Workbench implements Component {
     return body;
   }
   private answerText(turn: Node) {
+    if (turn.kind === 'review') return this.app.reviewHistory?.(turn.id).map(activity =>
+      (activity.kind === 'sync' ? '同步' : activity.kind === 'aborted' ? '中止' : '提问') +
+      '  ' + clean(activity.text) + '\n' + clean(activity.answer)).join('\n\n') || '尚无 Review 对话';
     if (this.answerBody?.turn === turn) return this.answerBody.text;
     let text = clean(turn.text);
     if (turn.kind !== 'root') {
@@ -244,11 +263,24 @@ export class Workbench implements Component {
     }
   }
   private async activate(req: Switch, stop = false) {
-    if (this.app.busy && !stop) {
+    const active = this.treeData().nodes.get(this.app.active().turnId);
+    const currentReview = req.codeReview && active?.kind === 'review' && (active.id === req.id || active.parent === req.id) && !this.app.issue();
+    if (this.app.busy && !stop && !currentReview) {
       this.dialog = { kind: 'switch', request: req };
       return;
     }
     await this.action(async () => {
+      if (req.codeReview) {
+        if (!this.app.openCodeReview) return;
+        const review = await this.app.openCodeReview(req.id, req.pathId, stop);
+        this.codeReview = new CodeReviewView(this.app as CodeReviewPort, review, this.editor, this.repaint, () => {
+          this.codeReview = undefined;
+          this.enterTree();
+          this.change();
+        });
+        this.screen = 'codeReview';
+        return;
+      }
       const res = await this.app.activate(req.id, req.before ? 'before' : 'after', {
         stop,
         forceFork: req.fork,
@@ -275,6 +307,10 @@ export class Workbench implements Component {
     return this.visibleChoices()[this.choice];
   }
   private async merge(row: TreeRow) {
+    if (row.turn.kind === 'review') {
+      this.message = '请在普通轮次上选择合入来源和目标';
+      return;
+    }
     if (!this.source) {
       this.source = { id: row.turn.id, pathId: row.pathId, label: this.roundLabel(row) };
       return;
@@ -370,6 +406,7 @@ export class Workbench implements Component {
       if (choice && this.app.recoveryChoices().includes(choice)) {
         this.dialog = undefined;
         await this.action(async () => {
+          this.codeReview?.dispose();
           await this.app.recover(
             choice,
             choice === 'attach' && this.screen === 'tree' ? this.highlighted : undefined
@@ -395,9 +432,12 @@ export class Workbench implements Component {
   }
   async key(data: string) {
     try {
-      if (!['prompt', 'candidate'].includes(this.screen) && /^[A-Z]$/.test(data)) data = data.toLowerCase();
+      if (!['prompt', 'candidate', 'codeReview'].includes(this.screen) && /^[A-Z]$/.test(data)) data = data.toLowerCase();
       if (matchesKey(data, 'ctrl+c')) {
-        if (!this.working) this.close();
+        if (!this.working) {
+          this.codeReview?.dispose();
+          this.close();
+        }
         return;
       }
       if (matchesKey(data, 'f1')) {
@@ -420,6 +460,7 @@ export class Workbench implements Component {
         return;
       }
       if (this.screen === 'tree') await this.treeKey(data);
+      else if (this.screen === 'codeReview') await this.codeReview?.key(data);
       else if (this.screen === 'prompt' || this.screen === 'candidate') {
         if (this.working) return;
         if (matchesKey(data, 'escape')) {
@@ -479,13 +520,11 @@ export class Workbench implements Component {
           this.highlighted = this.sources[this.evidenceIndex]!;
           this.pathHint = '';
           // A source link can lead into a branch the user has folded.
-          const nodes = this.treeData().nodes;
-          for (let parent = nodes.get(this.highlighted)?.parent; parent; parent = nodes.get(parent)?.parent)
-            if (this.folded.delete(parent)) this.tree = undefined;
+          this.unfoldAncestors(this.highlighted);
           this.screen = 'tree';
           this.viewingEvidence = true;
           this.detailOffset = 0;
-          this.showTrace = false;
+          this.previewMode = 'body';
         }
       } else if (this.screen === 'drafts') {
         if (matchesKey(data, 'escape')) {
@@ -514,7 +553,7 @@ export class Workbench implements Component {
       return;
     }
     if (data === 't') {
-      this.showTrace = !this.showTrace;
+      this.previewMode = this.previewMode === 'intro' ? 'body' : this.previewMode === 'body' ? 'trace' : 'intro';
       this.detailOffset = 0;
       return;
     }
@@ -553,6 +592,15 @@ export class Workbench implements Component {
       this.draftIndex = 0;
     }
     if (data === 'm') await this.merge(row);
+    if (matchesKey(data, 'ctrl+r') || (row.turn.kind === 'review' && matchesKey(data, 'enter'))) {
+      if (!isKeyRepeat(data)) await this.activate({ id: row.turn.id, pathId: row.pathId, before: false, fork: false, codeReview: true });
+      return;
+    }
+    if (data === 'i' && this.previewMode === 'intro') {
+      this.app.nodeIntroduction?.(row.turn.id, true);
+      return;
+    }
+    if (row.turn.kind === 'review' && (data === 'f' || data === 'r')) return;
     if (matchesKey(data, 'enter') || data === 'f' || data === 'r') {
       if (data === 'r' && row.turn.kind !== 'chat' && row.turn.kind !== 'merge') {
         this.message = '选择问答或合入轮次以改写提问';
@@ -585,7 +633,17 @@ export class Workbench implements Component {
     return this.theme?.fg(color, text) ?? ('\x1b[' + ansiInk[color] + 'm' + text + '\x1b[39m');
   }
   private roundLabel(row: TreeRow) {
-    return (this.treeData().paths.get(row.pathId)?.label ?? '?') + row.round;
+    const { nodes, paths } = this.treeData();
+    if (row.turn.kind === 'review') {
+      const origin = nodes.get(row.turn.parent!);
+      return (paths.get(origin?.pathId ?? '')?.label ?? '?') + row.round + syncSuffix(origin, nodes) + '-R';
+    }
+    return (paths.get(row.pathId)?.label ?? '?') + row.round;
+  }
+  private nodeLabel(id: string) {
+    const { nodes } = this.treeData();
+    const origin = nodes.get(id);
+    return positionLabel(id, origin?.pathId ?? '', nodes, branchLabels(this.app.paths())) + syncSuffix(origin, nodes);
   }
   private treeHeading(width: number) {
     const { paths, destination } = this.treeData();
@@ -601,9 +659,10 @@ export class Workbench implements Component {
     const row = rows[this.indexIn(rows)];
     const fold = row?.hasChildren ? (this.folded.has(row.turn.id) ? '空格 展开' : '空格 折叠') : '';
     const rewrite = row && (row.turn.kind === 'chat' || row.turn.kind === 'merge') ? 'R 改写' : '';
+    const review = row?.turn.kind === 'review';
     const groups = [
-      ['↑↓ 选轮次', 'PgUp/PgDn 翻页', this.showTrace ? 'T 正文' : 'T 执行记录', fold, 'Enter 继续', 'F 分叉', rewrite, this.source ? 'M 选目标' : 'M 合入', 'Tab 返回', 'F1 键位'],
-      ['↑↓ 选轮次', 'PgUp/PgDn 翻页', this.showTrace ? 'T 正文' : 'T 记录', 'Tab 返回', 'F1 键位'],
+      ['↑↓ 选轮次', 'PgUp/PgDn 翻页', 'T 切换预览', fold, 'Ctrl+R 代码Review', 'Enter 继续', review ? '' : 'F 分叉', rewrite, review ? '' : this.source ? 'M 选目标' : 'M 合入', 'Tab 返回', 'F1 键位'],
+      ['↑↓ 选轮次', 'PgUp/PgDn 翻页', 'T 切换预览', 'Ctrl+R 代码Review', 'F1 键位'],
       ['↑↓ 选轮次', '[/] 翻页', 'F1 键位'],
       ['[/] 翻页', 'F1 键位'],
       ['F1 键位'],
@@ -631,12 +690,9 @@ export class Workbench implements Component {
     else if (kind === 'merge') glyph = '↗';
     else if (kind === 'aborted') { glyph = '×'; color = 'error'; }
     if (live) { glyph = '◉'; color = 'success'; }
-    const title = r.alias ? '分叉起点' : summary(r.turn.text) || kinds[kind];
-    const status = !r.alias && (kind === 'merge' || kind === 'aborted') ? kinds[kind] + ' · ' : '';
     const label = this.roundLabel(r) + (folded ? ' ▸' : '') + (source ? ' 来源' : '');
     const body = this.ink('borderMuted', r.prefix) + this.ink(color, glyph) + ' ' +
-      this.ink(live ? 'success' : 'accent', label) + '  ' + this.ink('muted', status) +
-      (selected ? bold(title) : title);
+      this.ink(live ? 'success' : 'accent', label);
     return { selected, live, source, body, connector: r.connector, width: -1, column: 0, line: '' };
   }
   private treeBody(width: number, height: number) {
@@ -681,10 +737,19 @@ export class Workbench implements Component {
       }
       list.push(nodeLine(frame));
     }
-    const detailHeight = split ? paneHeight : Math.max(1, paneHeight - list.length - 1);
+    if (!split) {
+      list.length = Math.min(list.length, listHeight);
+      while (list.length < listHeight) list.push('');
+    }
+    const detailHeight = split ? paneHeight : Math.max(1, height - listHeight - 2);
     const meta = paths.get(current.pathId);
-    this.previewPane = { x: split ? treeWidth + 3 : 0, y: split ? 2 : list.length + 3, height: detailHeight };
-    const preview = this.showTrace ? this.evidence(current.turn.id) || '本轮没有执行记录' : this.answerText(current.turn);
+    this.previewPane = { x: split ? treeWidth + 3 : 0, y: split ? 2 : listHeight + 3, height: detailHeight };
+    const intro = this.previewMode === 'intro' ? this.app.nodeIntroduction?.(current.turn.id) : undefined;
+    const status = intro?.pending ? (intro.value ? '更新中' : '正在生成简介…')
+      : intro?.error ? '简介生成失败 · I 重试' : '';
+    const preview = this.previewMode === 'trace' ? this.evidence(current.turn.id) || '本轮没有执行记录'
+      : intro ? [status, intro.value && clean(intro.value.text), intro.error && clean(intro.error)].filter(Boolean).join('\n')
+      : this.answerText(current.turn);
     const visible = detailHeight > 1 ? this.clipDetails(preview, previewWidth, detailHeight - 1) : [];
     const more = visible.length > 0 && this.details && (this.details.next <= preview.length ||
       this.detailOffset + visible.length < this.details.lines.length);
@@ -692,7 +757,8 @@ export class Workbench implements Component {
       ? ' · ' + (this.detailOffset ? '↑ ' : '') + (this.detailOffset + 1) + '–' +
         (this.detailOffset + visible.length) + (more ? ' ↓' : ' 行') : '';
     const caption = bold('预览 ' + this.roundLabel(current)) + this.ink('muted', ' · ' +
-      (this.showTrace ? '执行记录' : current.alias ? '分叉起点' : kinds[current.turn.kind]) + range);
+      (this.previewMode === 'trace' ? '执行记录' : this.previewMode === 'body' ? '正文'
+        : intro?.value?.category ?? (current.alias ? '分叉起点' : kinds[current.turn.kind])) + range);
     const ref = meta?.ref ?? '';
     const git = ref.replace(/^(qharness\/[0-9a-f]{8})[0-9a-f-]{20,}$/i, '$1…');
     const captionWithRef = git && detailHeight >= 3 && visibleWidth(caption) + visibleWidth(git) + 3 <= previewWidth
@@ -787,10 +853,12 @@ export class Workbench implements Component {
   render(inputWidth: number): string[] {
     const width = Math.max(1, inputWidth),
       h = Math.max(3, this.rows());
-    const editing = this.screen === 'candidate' || this.screen === 'prompt';
+    const editing = this.screen === 'candidate' || this.screen === 'prompt'
+      || (this.screen === 'codeReview' && !!this.codeReview?.editing);
     this.editor.focused = editing && !this.dialog && !this.help;
     const titles: Record<Screen, string> = {
       tree: '轮次树',
+      codeReview: '代码 Review',
       review: '合入 Review',
       compare: '分支对照',
       prompt: '最终提示词',
@@ -798,9 +866,13 @@ export class Workbench implements Component {
       sources: '证据来源',
       drafts: '待发送草稿',
     };
-    const title = this.screen === 'tree' ? this.treeHeading(width) : bold('QHarness  /  ' + titles[this.screen]);
+    const title = this.screen === 'tree' ? this.treeHeading(width) : this.screen === 'codeReview' && this.codeReview
+      ? bold('代码 Review · 审查 ' + this.nodeLabel(this.codeReview.review.originalId) +
+        ' · 工作位置 ' + this.treeData().destination)
+      : bold('QHarness  /  ' + titles[this.screen]);
     const hints: Record<Screen, string> = {
-      tree: '↑↓ 选轮次 · PgUp/PgDn 或 [ / ] 翻阅预览 · T 正文/执行记录 · 空格 折叠/展开 · Enter 继续 · F 分叉 · R 改写 · M 来源/目标 · E 来源 · D 草稿 · Tab 返回对话 · Esc 返回 · ←→ 平移 · Q 关闭轮次树',
+      tree: '↑↓ 选轮次 · PgUp/PgDn 或 [ / ] 翻阅预览 · T 简介/正文/执行记录 · I 重试简介 · Ctrl+R 代码Review · 空格 折叠/展开 · Enter 继续 · F 分叉 · R 改写 · M 来源/目标 · E 来源 · D 草稿 · Tab 返回对话 · Esc 返回 · ←→ 平移 · Q 关闭轮次树',
+      codeReview: 'F8 聚焦差异 · Tab 切换焦点 · [/] 文件 · N/P 变更块 · ↑↓ 选择 · PgUp/PgDn 翻阅 · C 覆盖范围 · R 结构关系 · Ctrl+T 执行记录 · Enter 发送或定位 · Ctrl+X 停止 · Esc 返回树',
       review: '↑↓ 选择 · 空格 勾选 · I 改写 · E 来源 · C 对照 · V 已采纳 · Enter 审最终提示词 · Esc 树',
       compare: 'PgUp/PgDn 浏览两条路径的证据 · Esc 返回审阅',
       prompt: 'Enter 恢复目标并发送 · Shift+Enter 换行 · Esc 返回逐项审阅',
@@ -854,6 +926,9 @@ export class Workbench implements Component {
     switch (this.screen) {
       case 'tree':
         body = this.treeBody(width, room);
+        break;
+      case 'codeReview':
+        body = this.codeReview?.render(width, room) ?? [];
         break;
       case 'review':
         body = this.reviewBody(width, room);
@@ -921,15 +996,38 @@ function pathLabel(index: number) {
     label = String.fromCharCode(65 + ((n - 1) % 26)) + label;
   return label || '?';
 }
+function branchLabels(paths: readonly Path[]) {
+  return new Map(paths.filter(path => !path.reviewOf).map((path, i) => [path.id, pathLabel(i)]));
+}
+function syncSuffix(origin: Node | undefined, nodes: ReadonlyMap<string, Node>) {
+  let count = 0;
+  for (let node = origin; node?.kind === 'sync' && node.pathId === origin?.pathId; node = nodes.get(node.parent ?? '')) count++;
+  return count ? '.' + count : '';
+}
+function positionLabel(id: string, pathId: string, nodes: ReadonlyMap<string, Node>, labels: ReadonlyMap<string, string>) {
+  const node = nodes.get(id);
+  let round = 0;
+  for (let turn = node; turn; turn = turn.parent ? nodes.get(turn.parent) : undefined)
+    if (turn.kind !== 'root' && turn.kind !== 'sync' && turn.kind !== 'review') round++;
+  const review = node?.kind === 'review';
+  const key = review && node.parent ? nodes.get(node.parent)?.pathId : pathId;
+  const suffix = review ? syncSuffix(nodes.get(node.parent ?? ''), nodes) + '-R' : '';
+  return (labels.get(key ?? '') ?? '?') + round + suffix;
+}
 
 export function destinationLine(
-  app: Pick<WorkbenchPort, 'active' | 'paths'> & { roundNumber(id: string): number }
+  app: Pick<WorkbenchPort, 'active' | 'paths'> & Partial<Pick<WorkbenchPort, 'turns'>> & { roundNumber(id: string): number }
 ) {
   const active = app.active(),
     paths = app.paths();
+  const labels = branchLabels(paths);
+  if (app.turns && paths.some(path => path.id === active.pathId && path.reviewOf)) {
+    const nodes = new Map(app.turns().map(turn => [turn.id, turn]));
+    return '发送到 ' + positionLabel(active.turnId, active.pathId, nodes, labels) + ' · ' + summary(active.ref);
+  }
   return (
     '发送到 ' +
-    pathLabel(paths.findIndex((p) => p.id === active.pathId)) +
+    (labels.get(active.pathId) ?? '?') +
     ' · 第 ' +
     app.roundNumber(active.turnId) +
     ' 轮 · ' +

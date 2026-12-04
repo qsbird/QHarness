@@ -32,6 +32,12 @@ export function resolveRoundEntry(manager: EntryReader, turns: Turn[], id: strin
   for (let i = chain.length - 1; i >= 0; i--) {
     const ancestor = chain[i];
     if (isMarker(ancestor, 'operation') || isMarker(ancestor, 'external')) {
+      const data = ancestor.type === 'custom' ? ancestor.data as { id?: string; reviewNodeId?: string } | undefined : undefined;
+      if (data?.reviewNodeId) {
+        const review = turns.find(t => t.id === data.reviewNodeId && t.kind === 'review');
+        return review?.anchor && manager.getBranch(review.anchor).some(e => e.id === id)
+          ? { turn: review, boundary: 'after' } : undefined;
+      }
       const opId =
         ancestor.type === 'custom' ? (ancestor.data as { id?: string } | undefined)?.id : undefined;
       const turn = opId

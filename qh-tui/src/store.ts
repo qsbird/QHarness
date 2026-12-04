@@ -8,12 +8,13 @@ export interface Branch {
   ref: string;
   tip: string;
   materialized: boolean;
+  reviewOf?: string;
 }
 export interface Turn {
   id: string;
   parent: string | null;
   pathId: string;
-  kind: 'root' | 'chat' | 'sync' | 'merge' | 'aborted';
+  kind: 'root' | 'chat' | 'sync' | 'merge' | 'aborted' | 'review';
   text: string;
   answer: string;
   before: string;
@@ -56,7 +57,7 @@ export class Store {
         SELECT r.id, json_extract(r.value, '$.parent'), json_extract(r.value, '$.kind')
         FROM lineage JOIN records r ON r.collection = 'turns' AND r.id = lineage.parent
       )
-      SELECT count(*) AS round FROM lineage WHERE kind NOT IN ('root', 'sync')
+      SELECT count(*) AS round FROM lineage WHERE kind NOT IN ('root', 'sync', 'review')
     `).get(turnId)!;
     return Number(row.round);
   }
